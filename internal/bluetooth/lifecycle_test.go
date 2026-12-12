@@ -131,6 +131,7 @@ func newTestManager(reg *fakeRegistrar) *Manager {
 		lifecycleCancel:   cancel,
 		retryBase:         time.Millisecond,
 		unregisterTimeout: 20 * time.Millisecond,
+		closeSettle:       20 * time.Millisecond,
 	}
 }
 

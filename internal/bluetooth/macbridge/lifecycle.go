@@ -19,11 +19,21 @@ type PowerEvent struct {
 }
 
 // PowerTransitionsSupported reports whether a verified non-polling source for
-// controller power and system sleep/wake exists. IOKit system power,
-// NSWorkspace sleep/wake, and IOBluetooth controller notifications are all
-// candidates; none has been proven in the daemon launch context, so the watcher
-// deliberately reports only its measured initial state.
-func PowerTransitionsSupported() bool { return false }
+// controller power transitions exists. The source is the public
+// IOBluetoothHostControllerPoweredOnNotification and
+// IOBluetoothHostControllerPoweredOffNotification names declared in the SDK
+// (IOBluetooth/objc/IOBluetoothHostController.h). A hardware probe on
+// macOS 27.2 (2026-12-12) cycled the radio with blueutil while observing both
+// notification centres: every transition arrived on the in-process
+// NSNotificationCenter default centre and none on
+// NSDistributedNotificationCenter, and delivery required a retained
+// [IOBluetoothHostController defaultController]. End-to-end delivery through
+// the bridge was verified in the daemon's main-run-loop configuration (an
+// unpumped dedicated run loop observed no delivery), and the bridge
+// re-posts handling onto its run loop accordingly. System sleep/wake is not
+// claimed: no NSWorkspace source is wired, so PowerWake is never emitted by
+// the bridge.
+func PowerTransitionsSupported() bool { return true }
 
 // PowerTransitionSupport returns nil when transition events can be delivered and
 // a typed error otherwise. Callers use it to explain why a transition channel

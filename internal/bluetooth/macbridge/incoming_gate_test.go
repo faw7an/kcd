@@ -17,11 +17,13 @@ func TestIncomingGateFailsClosedByDefault(t *testing.T) {
 	}
 }
 
-func TestPowerTransitionsAreTypedUnsupported(t *testing.T) {
-	if PowerTransitionsSupported() {
-		t.Fatal("power transitions must not be reported as supported without native evidence")
+func TestPowerTransitionsAreSupported(t *testing.T) {
+	// The IOBluetoothHostController powered-on/off notification source was
+	// verified on hardware (see lifecycle.go), so the gate is open.
+	if !PowerTransitionsSupported() {
+		t.Fatal("power transitions must be reported as supported after native verification")
 	}
-	if err := PowerTransitionSupport(); !errors.Is(err, ErrPowerWatchUnsupported) {
-		t.Fatalf("PowerTransitionSupport() = %v, want ErrPowerWatchUnsupported", err)
+	if err := PowerTransitionSupport(); err != nil {
+		t.Fatalf("PowerTransitionSupport() = %v, want nil", err)
 	}
 }

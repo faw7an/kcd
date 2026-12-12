@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"sync"
+	"time"
 )
 
 // dialResult is published exactly once by a dial attempt. Ownership of conn
@@ -21,6 +22,7 @@ type dialState struct {
 	canonical string
 	ctx       context.Context
 	done      chan struct{}
+	started   time.Time
 
 	mu        sync.Mutex
 	result    dialResult
@@ -36,6 +38,7 @@ func newDialState(ctx context.Context, canonical string) *dialState {
 		canonical: canonical,
 		ctx:       ctx,
 		done:      make(chan struct{}),
+		started:   time.Now(),
 	}
 }
 

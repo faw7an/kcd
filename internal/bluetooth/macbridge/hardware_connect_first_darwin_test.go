@@ -71,29 +71,23 @@ func TestHardwareConnectFirst(t *testing.T) {
 
 	logHardwareConnected(t, bridge, address, "before_openConnection")
 	var device objc.ID
-	var connectStatus int32
 	var deviceLookupErr error
 	connectStarted := time.Now()
-	// BluetoothHCIPageTimeout uses 0.625 ms slots. 16,000 slots bound the
-	// synchronous baseband create-connection request to 10 seconds; the queue
-	// wait has two seconds of scheduling/return overhead.
+	// 12 s bounds the ~10 s synchronous page plus scheduling overhead.
 	connectCtx, cancelConnect := context.WithTimeout(context.Background(), 12*time.Second)
 	postErr := bridge.loop.PostWait(connectCtx, func() {
 		device, deviceLookupErr = bridge.api.deviceWithAddress(address)
-		if deviceLookupErr != nil {
-			connectStatus = -1
-			return
-		}
-		// Verified in the macOS 27.2 SDK IOBluetoothDevice.h:622. A nil target
-		// makes this overload synchronous; 16,000 HCI slots are 10 seconds.
-		connectStatus = bridge.api.cache.sendInt32(device,
-			"openConnection:withPageTimeout:authenticationRequired:", objc.ID(0), uint16(16000), int8(0))
 	})
 	cancelConnect()
-	t.Logf("openConnection selector=openConnection:withPageTimeout:authenticationRequired: SDK=MacOSX27.2.sdk/System/Library/Frameworks/IOBluetooth.framework/Headers/objc/IOBluetoothDevice.h:622 timeout=10s(nil target; 16000 HCI slots) IOReturn=%d elapsed=%s queue_error=%v lookup_error=%v",
-		connectStatus, time.Since(connectStarted).Round(time.Millisecond), postErr, deviceLookupErr)
 	if postErr != nil {
-		t.Fatalf("openConnection did not complete within 10 s: %v", postErr)
+		t.Fatalf("device lookup did not complete: %v", postErr)
+	}
+	if deviceLookupErr != nil {
+		t.Fatalf("device lookup: %v", deviceLookupErr)
+	}
+	// Exercise the production connect-first seam, not a copy of it.
+	if err := bridge.ensureBaseband(newDialState(context.Background(), address), device); err != nil {
+		t.Fatalf("ensureBaseband after %s: %v", time.Since(connectStarted).Round(time.Millisecond), err)
 	}
 	logHardwareConnected(t, bridge, address, "after_openConnection")
 

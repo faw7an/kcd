@@ -134,7 +134,34 @@ func logProcessIdentity() {
 	fmt.Fprintf(os.Stderr, "macbridge: startup codesign=%q parent_pid=%d parent_name=%q\n", identity, parent, name)
 }
 
-func logDelegateDiagnostics(cache *objcCache, delegate objc.ID, api *runtimeAPI) {
+// iorReturnName maps the IOReturn values this transport produces to their SDK
+// names so a log line explains itself without the numeric code.
+func iorReturnName(status int32) string {
+	switch uint32(status) {
+	case 0:
+		return "kIOReturnSuccess"
+	case 0xE00002BC:
+		return "kIOReturnError"
+	case 0xE00002BE:
+		return "kIOReturnNoResources"
+	case 0xE00002D6:
+		return "kIOReturnTimeout"
+	case 0xE00002ED:
+		return "kIOReturnNotResponding"
+	default:
+		return fmt.Sprintf("IOReturn 0x%08X", uint32(status))
+	}
+}
+
+// logSDPCompletion records one SDP outcome in a form that can be compared with
+// the phone's actual listening channel. It deliberately omits addresses, names
+// and service descriptions: only the timing, status and resolved numbers.
+func logSDPCompletion(status int32, elapsed time.Duration, found bool, channel uint8) {
+	fmt.Fprintf(os.Stderr, "macbridge: sdp complete status=%d elapsed_ms=%d kde_uuid_present=%t rfcomm_channel=%d\n",
+		status, elapsed.Milliseconds(), found, channel)
+}
+
+func logDelegateDiagnostics(cache *objcCache, api *runtimeAPI) {
 	var classGetMethod func(objc.Class, objc.SEL) uintptr
 	var methodEncoding func(uintptr) *byte
 	objcLib, err := purego.Dlopen("/usr/lib/libobjc.A.dylib", purego.RTLD_NOW|purego.RTLD_GLOBAL)
@@ -146,7 +173,7 @@ func logDelegateDiagnostics(cache *objcCache, delegate objc.ID, api *runtimeAPI)
 			purego.RegisterFunc(&methodEncoding, sym)
 		}
 	}
-	selectors := []string{"rfcommChannelOpenComplete:status:", "rfcommChannelClosed:", "rfcommChannelData:data:length:", "rfcommChannelWriteComplete:refcon:status:", "sdpQueryComplete:status:", incomingNotificationSelector}
+	selectors := []string{"rfcommChannelOpenComplete:status:", "rfcommChannelClosed:", "rfcommChannelData:data:length:", "rfcommChannelWriteComplete:refcon:status:", "l2capChannelOpenComplete:status:", "l2capChannelClosed:", "l2capChannelData:data:length:", "l2capChannelWriteComplete:refcon:status:", basebandDisconnectSelector, incomingNotificationSelector}
 	for _, name := range selectors {
 		selector, err := cache.sel(name)
 		encoding := "<unavailable>"

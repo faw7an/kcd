@@ -41,6 +41,7 @@ type macBridge interface {
 	EnableIncoming(context.Context) error
 	DisableIncoming(context.Context) error
 	WatchPower(context.Context) (<-chan macbridge.PowerEvent, func(), error)
+	LinkOwned(string) bool
 	Done() <-chan struct{}
 	Close() error
 }
@@ -147,12 +148,12 @@ func (p *darwinPlatform) Unexport() error {
 	return nil
 }
 
-// WatchOwner emits the measured controller state once, then reports owner loss
-// if the bridge's run loop stops. The underlying WatchPower source may later
-// carry verified power/sleep transitions; until native evidence exists it is
-// initial-state-only and WatchPowerTransitions reports the typed
-// macbridge.ErrPowerWatchUnsupported gap. No polling or invented transition is
-// added here.
+// WatchOwner emits the measured controller state first, then every verified
+// controller power transition: powered-off maps to false (owner loss, so the
+// manager drops links and stops reconnecting) and powered-on maps to true
+// (the manager re-registers and the availability handler fires). Bridge loss
+// also maps to false. No polling is involved; see macbridge.WatchPower for
+// the notification source and its hardware evidence.
 func (p *darwinPlatform) WatchOwner(ctx context.Context) (<-chan bool, func(), error) {
 	if p.bridge == nil {
 		return nil, nil, fmt.Errorf("bluetooth: IOBluetooth bridge is not open")
@@ -225,6 +226,7 @@ func (p *darwinPlatform) Status(ctx context.Context) (Status, error) {
 			Name:      device.Name,
 			Paired:    device.Paired,
 			Connected: device.Connected,
+			LinkOwned: p.bridge.LinkOwned(address),
 		})
 	}
 	return Status{PowerOn: powered, Devices: devices}, nil

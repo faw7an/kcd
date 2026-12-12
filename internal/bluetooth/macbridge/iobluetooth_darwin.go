@@ -93,6 +93,18 @@ func (a *runtimeAPI) deviceConnected(device objc.ID) bool {
 	return a.cache.sendInt8(device, "isConnected") != 0
 }
 
+// openBasebandConnection establishes the ACL link with the synchronous
+// overload verified in the macOS 27.2 SDK (IOBluetoothDevice.h): a nil target
+// blocks until the page completes. pageTimeout uses HCI slots of 0.625 ms.
+func (a *runtimeAPI) openBasebandConnection(device objc.ID, pageTimeout uint16, authenticate bool) int32 {
+	var auth int8
+	if authenticate {
+		auth = 1
+	}
+	return a.cache.sendInt32(device,
+		"openConnection:withPageTimeout:authenticationRequired:", objc.ID(0), pageTimeout, auth)
+}
+
 func (a *runtimeAPI) pairedDevices() ([]PairedDevice, error) {
 	class, err := a.cache.class("IOBluetoothDevice")
 	if err != nil {
@@ -146,32 +158,14 @@ func (a *runtimeAPI) sdpUUID16(value uint16) (objc.ID, error) {
 	return a.sdpUUID([]byte{byte(value >> 8), byte(value)})
 }
 
-func serviceUUIDBytes() (standard [16]byte, reversed [16]byte, err error) {
+func serviceUUIDBytes() ([16]byte, error) {
+	var standard [16]byte
 	raw, err := hex.DecodeString(strings.ReplaceAll(ServiceUUID, "-", ""))
 	if err != nil || len(raw) != 16 {
-		return standard, reversed, fmt.Errorf("macbridge: invalid service UUID %q", ServiceUUID)
+		return standard, fmt.Errorf("macbridge: invalid service UUID %q", ServiceUUID)
 	}
 	copy(standard[:], raw)
-	for i := range raw {
-		reversed[i] = raw[len(raw)-1-i]
-	}
-	return standard, reversed, nil
-}
-
-func (a *runtimeAPI) serviceUUIDs() ([]objc.ID, error) {
-	standard, reversed, err := serviceUUIDBytes()
-	if err != nil {
-		return nil, err
-	}
-	first, err := a.sdpUUID(standard[:])
-	if err != nil {
-		return nil, err
-	}
-	second, err := a.sdpUUID(reversed[:])
-	if err != nil {
-		return nil, err
-	}
-	return []objc.ID{first, second}, nil
+	return standard, nil
 }
 
 // incomingServiceDictionary builds the candidate SDP record for the KDE
@@ -179,7 +173,7 @@ func (a *runtimeAPI) serviceUUIDs() ([]objc.ID, error) {
 // been verified against a macOS SDK or hardware; the function stays unreachable
 // until IncomingSupportVerified flips.
 func (a *runtimeAPI) incomingServiceDictionary() (objc.ID, error) {
-	standard, _, err := serviceUUIDBytes()
+	standard, err := serviceUUIDBytes()
 	if err != nil {
 		return 0, err
 	}
@@ -244,37 +238,6 @@ func (a *runtimeAPI) incomingServiceDictionary() (objc.ID, error) {
 	return dictionary, nil
 }
 
-func (a *runtimeAPI) startSDPQuery(device, delegate objc.ID, uuids []objc.ID) error {
-	// Native evidence from the throwaway probe: the one-argument query reliably
-	// delivers sdpQueryComplete, while the UUID-filtered variant did not fire on
-	// the tested macOS. Prefer the full query and cache the records.
-	switch {
-	case a.cache.respond(device, "performSDPQuery:"):
-		if status := a.cache.sendInt32(device, "performSDPQuery:", delegate); status != 0 {
-			return fmt.Errorf("macbridge: perform SDP query: IOReturn %d", status)
-		}
-		return nil
-	case a.cache.respond(device, "performSDPQuery:uuids:"):
-		array, err := a.cache.nsArray(uuids)
-		if err != nil {
-			return err
-		}
-		if status := a.cache.sendInt32(device, "performSDPQuery:uuids:", delegate, array); status != 0 {
-			return fmt.Errorf("macbridge: perform SDP query: IOReturn %d", status)
-		}
-		return nil
-	default:
-		return fmt.Errorf("%w: performSDPQuery selectors", ErrCallbackUnavailable)
-	}
-}
-
-func (a *runtimeAPI) serviceRecord(device objc.ID, uuid objc.ID) objc.ID {
-	if uuid == 0 || !a.cache.respond(device, "getServiceRecordForUUID:") {
-		return 0
-	}
-	return a.cache.sendID(device, "getServiceRecordForUUID:", uuid)
-}
-
 func (a *runtimeAPI) rfcommChannelID(record objc.ID) (uint8, error) {
 	if record == 0 {
 		return 0, ErrNoService
@@ -315,6 +278,41 @@ func (a *runtimeAPI) openRFCOMMChannel(device objc.ID, channelID uint8, delegate
 		return 0, fmt.Errorf("macbridge: open RFCOMM channel: IOReturn %d", status)
 	}
 	return channel, nil
+}
+
+// sdpPSM is the L2CAP protocol/service multiplexer of the SDP server.
+const sdpPSM uint16 = 0x0001
+
+// openL2CAPChannel opens an asynchronous L2CAP channel to psm. The completion is
+// delivered to the delegate's l2capChannelOpenComplete:status: method. The
+// channel can be non-nil even when status is an error, so the caller owns
+// closing it in every case.
+func (a *runtimeAPI) openL2CAPChannel(device objc.ID, psm uint16, delegate objc.ID) (objc.ID, int32) {
+	var channel objc.ID
+	status := a.cache.sendInt32(device, "openL2CAPChannelAsync:withPSM:delegate:",
+		unsafe.Pointer(&channel), psm, delegate)
+	return channel, status
+}
+
+func (a *runtimeAPI) writeL2CAP(channel objc.ID, data []byte, refcon uintptr) int32 {
+	if len(data) == 0 {
+		return -1
+	}
+	return a.cache.sendInt32(channel, "writeAsync:length:refcon:",
+		unsafe.Pointer(&data[0]), uint16(len(data)), refcon)
+}
+
+func (a *runtimeAPI) closeL2CAPChannel(channel objc.ID) {
+	if channel == 0 {
+		return
+	}
+	a.cache.sendVoid(channel, "closeChannel")
+}
+
+// setL2CAPDelegate registers the data listener. The SDK documents that a newly
+// opened L2CAP channel does not finish configuration until this is called.
+func (a *runtimeAPI) setL2CAPDelegate(channel, delegate objc.ID) int32 {
+	return a.cache.sendInt32(channel, "setDelegate:", delegate)
 }
 
 func (a *runtimeAPI) channelDevice(channel objc.ID) objc.ID {

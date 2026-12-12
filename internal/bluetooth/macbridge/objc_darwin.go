@@ -246,21 +246,6 @@ func (c *objcCache) sendVoid(id objc.ID, selector string, args ...any) {
 	_ = objc.Send[objc.ID](id, sel, args...)
 }
 
-func (c *objcCache) respond(id objc.ID, selector string) bool {
-	if id == 0 {
-		return false
-	}
-	responds, err := c.sel("respondsToSelector:")
-	if err != nil {
-		return false
-	}
-	name, err := c.sel(selector)
-	if err != nil {
-		return false
-	}
-	return objc.Send[int8](id, responds, name) != 0
-}
-
 func (c *objcCache) nsString(value string) (objc.ID, error) {
 	class, err := c.class("NSString")
 	if err != nil {

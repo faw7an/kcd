@@ -41,8 +41,13 @@ func registerDelegateClass() (objc.Class, error) {
 				{Cmd: objc.RegisterName("rfcommChannelClosed:"), Fn: cbChannelClosed},
 				{Cmd: objc.RegisterName("rfcommChannelData:data:length:"), Fn: cbChannelData},
 				{Cmd: objc.RegisterName("rfcommChannelWriteComplete:refcon:status:"), Fn: cbWriteComplete},
-				{Cmd: objc.RegisterName("sdpQueryComplete:status:"), Fn: cbSDPComplete},
+				{Cmd: objc.RegisterName("l2capChannelOpenComplete:status:"), Fn: cbL2CAPOpenComplete},
+				{Cmd: objc.RegisterName("l2capChannelClosed:"), Fn: cbL2CAPClosed},
+				{Cmd: objc.RegisterName("l2capChannelData:data:length:"), Fn: cbL2CAPData},
+				{Cmd: objc.RegisterName("l2capChannelWriteComplete:refcon:status:"), Fn: cbL2CAPWriteComplete},
+				{Cmd: objc.RegisterName(basebandDisconnectSelector), Fn: cbBasebandDisconnected},
 				{Cmd: objc.RegisterName(incomingNotificationSelector), Fn: cbChannelNotification},
+				{Cmd: objc.RegisterName(powerChangedSelector), Fn: cbPowerChanged},
 			},
 		)
 		if err != nil {
@@ -108,12 +113,41 @@ func cbWriteComplete(_ objc.ID, _ objc.SEL, channel objc.ID, refcon unsafe.Point
 	}
 }
 
-// cbSDPComplete uses the SDK-confirmed four-argument shape
-// (IOBluetoothDevice *, IOReturn) recorded during the feasibility work.
-func cbSDPComplete(_ objc.ID, _ objc.SEL, device objc.ID, status int32) {
-	logCallback("cbSDPComplete")
+// L2CAP delegate shapes follow the SDK declarations: open (channel, IOReturn),
+// data (channel, void*, size_t), closed (channel), write (channel, refcon,
+// IOReturn).
+func cbL2CAPOpenComplete(_ objc.ID, _ objc.SEL, channel objc.ID, status int32) {
+	logCallback("cbL2CAPOpenComplete")
 	if bridge := activeBridge.Load(); bridge != nil {
-		bridge.handleSDPComplete(device, status)
+		bridge.handleL2CAPOpenComplete(channel, status)
+	}
+}
+
+func cbL2CAPData(_ objc.ID, _ objc.SEL, channel objc.ID, data unsafe.Pointer, length uint) {
+	logCallback("cbL2CAPData")
+	bridge := activeBridge.Load()
+	if bridge == nil || length == 0 || data == nil {
+		return
+	}
+	if length > maxCallbackChunk {
+		bridge.handleL2CAPClosed(channel)
+		return
+	}
+	bridge.handleL2CAPData(channel, unsafe.Slice((*byte)(data), int(length)))
+}
+
+func cbL2CAPClosed(_ objc.ID, _ objc.SEL, channel objc.ID) {
+	logCallback("cbL2CAPClosed")
+	if bridge := activeBridge.Load(); bridge != nil {
+		bridge.handleL2CAPClosed(channel)
+	}
+}
+
+func cbL2CAPWriteComplete(_ objc.ID, _ objc.SEL, channel objc.ID, refcon unsafe.Pointer, status int32) {
+	logCallback("cbL2CAPWriteComplete")
+	_ = channel
+	if bridge := activeBridge.Load(); bridge != nil {
+		bridge.writes.complete(uint64(uintptr(refcon)), status)
 	}
 }
 
@@ -121,5 +155,36 @@ func cbChannelNotification(_ objc.ID, _ objc.SEL, _ objc.ID, channel objc.ID) {
 	logCallback("cbChannelNotification")
 	if bridge := activeBridge.Load(); bridge != nil {
 		bridge.handleIncomingChannel(channel)
+	}
+}
+
+// cbPowerChanged receives IOBluetoothHostController powered-on/off
+// notifications on the posting thread. It only identifies the transition and
+// re-posts handling onto the bridge run loop; no bridge state changes here.
+func cbPowerChanged(_ objc.ID, _ objc.SEL, notification objc.ID) {
+	logCallback("cbPowerChanged")
+	bridge := activeBridge.Load()
+	if bridge == nil || notification == 0 {
+		return
+	}
+	nameID := bridge.api.cache.sendID(notification, "name")
+	name, err := bridge.api.cache.goString(nameID)
+	if err != nil {
+		return
+	}
+	switch name {
+	case powerOnNotificationName:
+		bridge.postPowerTransition(true)
+	case powerOffNotificationName:
+		bridge.postPowerTransition(false)
+	}
+}
+
+// cbBasebandDisconnected receives the documented two-argument disconnect
+// notification used by the baseband teardown experiment.
+func cbBasebandDisconnected(_ objc.ID, _ objc.SEL, notification objc.ID, device objc.ID) {
+	logCallback("cbBasebandDisconnected")
+	if bridge := activeBridge.Load(); bridge != nil {
+		bridge.handleBasebandDisconnected(notification, device)
 	}
 }

@@ -2,8 +2,12 @@ package bluetooth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
+	"strings"
+
+	"github.com/bethropolis/kcd/internal/log"
 )
 
 // PairedDevice is one OS-bonded Bluetooth device. Bonded is the OS-level
@@ -13,16 +17,27 @@ type PairedDevice struct {
 	Name      string
 	Paired    bool
 	Connected bool
+	// LinkOwned reports whether this process opened the ACL link to the
+	// device (or successfully dialled over it), as opposed to inheriting a
+	// link opened by another client. Only backends that track link ownership
+	// report it; it stays false elsewhere, including Linux.
+	LinkOwned bool
 }
 
 // Status is a point-in-time view of the platform transport. Available reports
 // whether the shared manager has a registered transport; PowerOn and Devices
 // come from the measured platform state, never from config.
+//
+// LastDialError is the class of the most recent failed dial made through the
+// manager, for example "timeout" or "not_paired". It is a class label only:
+// never raw error text, which can embed peer addresses. It is empty when no
+// dial has failed since the last successful one.
 type Status struct {
-	Backend   string
-	Available bool
-	PowerOn   bool
-	Devices   []PairedDevice
+	Backend       string
+	Available     bool
+	PowerOn       bool
+	Devices       []PairedDevice
+	LastDialError string
 }
 
 // Status returns the current transport state from the platform backend. It is
@@ -35,9 +50,10 @@ func (m *Manager) Status(ctx context.Context) (Status, error) {
 	backend := m.platform
 	available := m.available && !m.closed
 	closed := m.closed
+	lastDialError := m.lastDialError
 	m.mu.Unlock()
 
-	status := Status{Backend: Backend(), Available: available}
+	status := Status{Backend: Backend(), Available: available, LastDialError: lastDialError}
 	if closed {
 		return status, fmt.Errorf("bluetooth: manager closed")
 	}
@@ -64,4 +80,68 @@ func (m *Manager) PairedDevices(ctx context.Context) ([]PairedDevice, error) {
 		return nil, err
 	}
 	return status.Devices, nil
+}
+
+// ProbeStatus briefly opens the platform backend to read measured controller
+// power and the OS-bonded device list, then closes it without registering a
+// profile. It exists for doctor, which runs outside the daemon; unlike Probe
+// it lists devices, which on macOS can surface a Bluetooth permission failure
+// instead of a powered-controller pass.
+func ProbeStatus(ctx context.Context, adapter string) (Status, error) {
+	backend, err := newPlatform(adapter, log.Nop(), nil)
+	if err != nil {
+		return Status{Backend: Backend()}, err
+	}
+	defer func() { _ = backend.Close() }()
+	status, err := backend.Status(ctx)
+	status.Backend = Backend()
+	return status, err
+}
+
+// recordDialError stores the class of err as the most recent dial failure so
+// Status can report it without exposing wrapped error text.
+func (m *Manager) recordDialError(err error) {
+	m.recordDialErrorClass(dialErrorClass(err))
+}
+
+func (m *Manager) recordDialErrorClass(class string) {
+	m.mu.Lock()
+	m.lastDialError = class
+	m.mu.Unlock()
+}
+
+// dialErrorClass maps a dial failure to a stable, address-free label. The
+// manager is platform-neutral, so typed platform classes arrive through
+// ClassifyDialError; the two wait-available causes are then separated by
+// their sentinel messages because status consumers need to tell an OS-unbonded
+// phone from a powered-off controller.
+func dialErrorClass(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, ErrUnsupported):
+		return "unsupported"
+	}
+	switch ClassifyDialError(err) {
+	case DialActionWaitAvailable:
+		msg := err.Error()
+		switch {
+		case strings.Contains(msg, "not paired"):
+			return "not_paired"
+		case strings.Contains(msg, "powered off"):
+			return "not_power_on"
+		default:
+			return "failed"
+		}
+	case DialActionRetryLinkRefresh:
+		return "link_refresh"
+	case DialActionRetryAmbiguousService:
+		return "ambiguous_service"
+	default:
+		return "failed"
+	}
 }

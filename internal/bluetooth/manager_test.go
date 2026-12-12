@@ -89,6 +89,29 @@ func TestDeliverConnClosedManagerClosesRaw(t *testing.T) {
 	}
 }
 
+func TestManagerCloseSettlesBeforeClosingLinks(t *testing.T) {
+	m := newTestManager(&fakeRegistrar{})
+	m.closeSettle = 300 * time.Millisecond
+
+	left, right := net.Pipe()
+	defer right.Close()
+	raw := &closeSignalConn{Conn: left, closed: make(chan struct{})}
+	m.links["AA:BB:CC:DD:EE:FF"] = &Link{Conn: raw}
+
+	started := time.Now()
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed < m.closeSettle {
+		t.Fatalf("Close returned after %s, want at least the %s settle", elapsed, m.closeSettle)
+	}
+	select {
+	case <-raw.closed:
+	default:
+		t.Fatal("link was not closed by Close")
+	}
+}
+
 func TestDeliverConnCloseDuringSettleClosesRaw(t *testing.T) {
 	m := newTestManager(&fakeRegistrar{})
 	m.settle = time.Hour

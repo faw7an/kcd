@@ -35,11 +35,7 @@ func TestHardwareProtocolExchange(t *testing.T) {
 	}
 
 	stream.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	identity, err := protocol.NewIdentityPacket(
-		"0123456789abcdef0123456789abcdef", "kcd bt test", "desktop", 0, nil, nil)
-	if err != nil {
-		t.Fatalf("build identity: %v", err)
-	}
+	identity := hardwareIdentity(t, "kcd bt test")
 	defer protocol.ReleasePacket(identity)
 	if err := protocol.WritePacket(stream, identity); err != nil {
 		t.Fatalf("write identity: %v", err)
@@ -58,4 +54,6 @@ func TestHardwareProtocolExchange(t *testing.T) {
 		t.Logf("peer device id=%s name=%q protocol=%d",
 			body.DeviceID, body.DeviceName, body.ProtocolVersion)
 	}
+	// Let the phone finish parsing our identity before the deferred close.
+	time.Sleep(hardwareSettle)
 }

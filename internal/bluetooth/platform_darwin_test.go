@@ -87,6 +87,8 @@ func (f *fakeMacBridge) WatchPower(ctx context.Context) (<-chan macbridge.PowerE
 	return events, cancel, nil
 }
 
+func (f *fakeMacBridge) LinkOwned(string) bool { return false }
+
 func (f *fakeMacBridge) Done() <-chan struct{} {
 	f.mu.Lock()
 	defer f.mu.Unlock()

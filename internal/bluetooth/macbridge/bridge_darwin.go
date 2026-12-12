@@ -4,6 +4,7 @@ package macbridge
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/ebitengine/purego/objc"
 
+	"github.com/bethropolis/kcd/internal/bluetooth/sdp"
 	"github.com/bethropolis/kcd/internal/log"
 )
 
@@ -30,6 +32,13 @@ const (
 	// deadline. Without a bound, one lost IOBluetooth completion stalls the mux
 	// writer goroutine for the life of the link and every channel on it.
 	rfcommWriteTimeout = 10 * time.Second
+	// channelCloseTimeout bounds the wait for rfcommChannelClosed after a
+	// native close request. Observed close callbacks arrive in well under a
+	// second; the bound keeps a lost callback from wedging reconnect forever.
+	channelCloseTimeout = 3 * time.Second
+	// basebandPageTimeout bounds the synchronous ACL create-connection call.
+	// HCI page timeout uses 0.625 ms slots, so 16,000 slots are 10 seconds.
+	basebandPageTimeout uint16 = 16000
 )
 
 var activeBridge atomic.Pointer[Bridge]
@@ -49,6 +58,60 @@ type Bridge struct {
 	dialGate *dialGate
 	mu       sync.Mutex
 
+	// Baseband seams, bound to the IOBluetooth runtime in Open so the
+	// connect-first decision can be tested without a radio.
+	deviceIsConnected func(objc.ID) bool
+	// linkConnected and linkTeardown are the seams for refreshInheritedLink;
+	// linkOwned records addresses whose ACL link this bridge opened or dialed over.
+	linkConnected func(ctx context.Context, canonical string) (bool, error)
+	linkTeardown  func(ctx context.Context, canonical string) error
+	linkOwned     map[string]bool
+	// powerCycled is set once the controller has powered off while this bridge
+	// ran; see linkIsOwned.
+	powerCycled bool
+	// availabilityGen increments on each controller power-on transition;
+	// refreshGen records the generation of an address's last inherited-link
+	// teardown, bounding refresh to one teardown per generation.
+	availabilityGen uint64
+	refreshGen      map[string]uint64
+	// power is the controller power watch state, created lazily by the first
+	// subscription. powerRegister is its registration seam so tests can
+	// substitute a fake for the native observers.
+	power           atomic.Pointer[powerHub]
+	powerRegister   func() (func(), error)
+	basebandConnect func(objc.ID, uint16, bool) int32
+	// closing tracks channels whose native close was requested but whose
+	// close callback has not arrived yet, keyed by channel id. A new dial to
+	// the same address waits on it: IOBluetooth completes opens serially per
+	// device, so overlapping a closing channel makes the next open hang until
+	// it times out. closingAddr maps each id to its peer so the wait can match
+	// by address without consulting the installed-link maps.
+	closing      map[uintptr]chan struct{}
+	closingAddr  map[uintptr]string
+	closeTimeout time.Duration
+	// sdpChannel is the L2CAP channel to the peer's SDP server for the
+	// in-flight own-SDP exchange; sdpData buffers a partial response PDU and
+	// sdpRecords decodes the browse results across continuations.
+	sdpChannel       objc.ID
+	sdpData          []byte
+	sdpRecords       *sdp.RecordDecoder
+	sdpTxID          uint16
+	sdpContinuations int
+	// sdpWrote guards against writing the request twice when the stack
+	// delivers more than one open completion for the same channel.
+	sdpWrote bool
+	// sdpOpened is set once the SDP channel's open completes. A channel that
+	// never opened produces no closed callback, so closeSDPChannel must not
+	// register a closing wait for it: the entry would block every later dial
+	// to the address for the life of the bridge.
+	sdpOpened bool
+	// sdpPendingOpen holds the dial whose SDP succeeded but whose RFCOMM open
+	// waits for the SDP L2CAP channel close callback. Overlapping the two
+	// IOBluetooth operations on one device is what hangs the next open.
+	sdpPendingOpen    *dialState
+	sdpPendingChannel uint8
+	sdpPendingID      uintptr
+
 	closed         atomic.Bool
 	dataBeforeGate atomic.Int64
 	closeOnce      sync.Once
@@ -58,7 +121,6 @@ type Bridge struct {
 	devices        map[uintptr]uintptr
 	early          *earlyData
 	sdpDial        *dialState
-	sdpDevice      objc.ID
 	openDial       *dialState
 	// retired holds abandoned dials whose device reference must not be released
 	// while the run loop could still be using it. Close releases them.
@@ -98,21 +160,29 @@ func Open(logger log.Logger, deliver func(address string, raw net.Conn, incoming
 		return nil, delegateErr
 	}
 	bridge := &Bridge{
-		logger:    logger,
-		api:       api,
-		loop:      loop,
-		delegate:  delegate,
-		deliver:   deliver,
-		callbacks: newCallbackTable(),
-		claims:    NewAddressClaims(),
-		dialGate:  newDialGate(),
-		writes:    newWriteRegistry(),
-		conns:     make(map[uintptr]*RFCOMMConn),
-		channels:  make(map[uintptr]string),
-		devices:   make(map[uintptr]uintptr),
-		early:     newEarlyData(64 << 10),
+		logger:      logger,
+		api:         api,
+		loop:        loop,
+		delegate:    delegate,
+		deliver:     deliver,
+		callbacks:   newCallbackTable(),
+		claims:      NewAddressClaims(),
+		dialGate:    newDialGate(),
+		writes:      newWriteRegistry(),
+		conns:       make(map[uintptr]*RFCOMMConn),
+		channels:    make(map[uintptr]string),
+		devices:     make(map[uintptr]uintptr),
+		early:       newEarlyData(64 << 10),
+		closing:     make(map[uintptr]chan struct{}),
+		closingAddr: make(map[uintptr]string),
+
+		closeTimeout: channelCloseTimeout,
 	}
-	if err := loop.PostWait(context.Background(), func() { logDelegateDiagnostics(&api.cache, delegate, api) }); err != nil {
+	bridge.deviceIsConnected = api.deviceConnected
+	bridge.linkConnected = bridge.deviceConnectedOnLoop
+	bridge.linkTeardown = bridge.TeardownAddress
+	bridge.basebandConnect = api.openBasebandConnection
+	if err := loop.PostWait(context.Background(), func() { logDelegateDiagnostics(&api.cache, api) }); err != nil {
 		logger.Warn("macbridge: delegate diagnostics unavailable", log.Error(err))
 	}
 	if !activeBridge.CompareAndSwap(nil, bridge) {
@@ -197,6 +267,9 @@ func (b *Bridge) Dial(ctx context.Context, canonical string) (net.Conn, error) {
 	if b.closed.Load() {
 		return nil, ErrBridgeClosed
 	}
+	if err := b.powerLossErr(); err != nil {
+		return nil, fmt.Errorf("macbridge: dial %s: %w", canonical, err)
+	}
 	// SDP completion and RFCOMM open share one delegate, so new outgoing opens
 	// are serialized. The gate is context-aware: a second dial must not wait
 	// past its own deadline behind a wedged first attempt.
@@ -210,7 +283,16 @@ func (b *Bridge) Dial(ctx context.Context, canonical string) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("macbridge: dial %s: %w", canonical, err)
 	}
+	// A previous link to this address may still be tearing down. Waiting here
+	// (bounded by the caller's context) avoids an open that queues behind a
+	// closing channel and then times out.
+	if err := b.waitChannelClose(ctx, canonical); err != nil {
+		return nil, fmt.Errorf("macbridge: dial %s: waiting for prior channel close: %w", canonical, err)
+	}
 
+	if err := b.refreshInheritedLink(ctx, canonical); err != nil {
+		return nil, fmt.Errorf("macbridge: dial %s: %w", canonical, err)
+	}
 	b.logger.Debug("macbridge: dial start", log.String("address", canonical))
 	dial := newDialState(ctx, canonical)
 	if err := b.loop.PostBeforeRun(func() { b.startDial(dial) }); err != nil {
@@ -218,10 +300,21 @@ func (b *Bridge) Dial(ctx context.Context, canonical string) (net.Conn, error) {
 	}
 	conn, err := awaitDial(ctx, b.loop.Done(), dial, func() { b.cancelDial(dial) })
 	if err != nil {
+		// Give the native close callback a bounded chance to run before
+		// returning: a reconnect must not overlap a still-closing channel.
+		b.awaitChannelClose(canonical)
+		if errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("%w: %w", ErrDialTimeout, err)
+		}
 		b.logger.Debug("macbridge: dial failed",
 			log.String("address", canonical), log.Error(err))
+		// Ownership is deliberately kept: a dial can fail after this bridge
+		// opened the link (for example the phone's KDE Connect service is not
+		// registered), and that link stays up. Clearing ownership would make
+		// the next attempt treat it as inherited and lock Bluetooth out.
 		return nil, fmt.Errorf("macbridge: dial %s: %w", canonical, err)
 	}
+	b.setLinkOwned(canonical, true)
 	b.logger.Debug("macbridge: dial delivered", log.String("address", canonical))
 	return conn, nil
 }
@@ -232,6 +325,9 @@ func (b *Bridge) Dial(ctx context.Context, canonical string) (net.Conn, error) {
 func (b *Bridge) dialStopped(dial *dialState) error {
 	if b.closed.Load() {
 		return ErrBridgeClosed
+	}
+	if err := b.powerLossErr(); err != nil {
+		return err
 	}
 	if err := dial.contextErr(); err != nil {
 		return err
@@ -280,10 +376,23 @@ func (b *Bridge) startDial(dial *dialState) {
 		b.finishDial(dial, nil, ErrBridgeClosed)
 		return
 	}
-	if !b.api.devicePaired(device) {
+	// A device object created from its address can report isPaired false for
+	// a moment after a fast process restart while the OS bond list already
+	// holds the bond (seen on hardware: listed=true, listed_paired=true,
+	// isPaired=false). The bond list is the authority for the OS bond.
+	bonded, err := b.deviceBonded(dial.canonical)
+	if err != nil {
+		b.finishDial(dial, nil, err)
+		return
+	}
+	if !bonded {
 		b.logger.Debug("macbridge: dial device is not OS-paired",
 			log.String("address", dial.canonical))
 		b.finishDial(dial, nil, fmt.Errorf("%w: %s", ErrNotPaired, dial.canonical))
+		return
+	}
+	if err := b.ensureBaseband(dial, device); err != nil {
+		b.finishDial(dial, nil, err)
 		return
 	}
 	if err := b.dialStopped(dial); err != nil {
@@ -291,70 +400,94 @@ func (b *Bridge) startDial(dial *dialState) {
 		return
 	}
 
-	// Android assigns the RFCOMM channel dynamically, and KDE Connect can
-	// advertise a different channel after an app restart. Always refresh SDP;
-	// macOS's cached records can point at a stale channel.
-	uuids, err := b.api.serviceUUIDs()
-	if err != nil {
-		b.finishDial(dial, nil, err)
-		return
-	}
-	if err := b.dialStopped(dial); err != nil {
-		b.finishDial(dial, nil, err)
-		return
-	}
-	b.beginSDP(dial, device)
-	b.logger.Debug("macbridge: dial SDP query start", log.String("address", dial.canonical))
-	if err := b.api.startSDPQuery(device, b.delegate, uuids); err != nil {
+	// macOS caches SDP records per device and keeps serving them after the
+	// phone's RFCOMM channel changes (see SDP_API_REVIEW.md). Query the SDP
+	// server directly over L2CAP PSM 1 instead of performSDPQuery:, which reads
+	// that cache.
+	b.beginSDP(dial)
+	b.logger.Debug("macbridge: dial SDP L2CAP query start", log.String("address", dial.canonical))
+	if err := b.openSDPChannel(dial.canonical, device); err != nil {
 		b.clearSDPDial(dial)
-		b.logger.Debug("macbridge: dial SDP query failed",
+		b.logger.Debug("macbridge: dial SDP L2CAP query failed",
 			log.String("address", dial.canonical), log.Error(err))
 		b.finishDial(dial, nil, err)
 		return
 	}
 }
 
+// deviceBonded reports whether canonical is in the OS paired-device list.
+func (b *Bridge) deviceBonded(canonical string) (bool, error) {
+	devices, err := b.api.pairedDevices()
+	if err != nil {
+		return false, fmt.Errorf("macbridge: read paired devices: %w", err)
+	}
+	for _, candidate := range devices {
+		if candidate.Address == canonical {
+			return candidate.Paired, nil
+		}
+	}
+	return false, nil
+}
+
+// ensureBaseband establishes the ACL/baseband link when the device is not
+// already connected. Native evidence shows SDP/open succeeds far more reliably
+// on an existing link, while a disconnected start often times out. The selector
+// is synchronous, so cancellation is checked before and after it, never
+// expected to interrupt it.
+func (b *Bridge) ensureBaseband(dial *dialState, device objc.ID) error {
+	if b.deviceIsConnected(device) {
+		// A link this bridge did not open (the OS or the phone brought it
+		// up after the pre-dial refresh looked) hangs the SDP open for the
+		// full dial budget, so fail now; the next attempt refreshes it.
+		if !b.linkIsOwned(dial.canonical) {
+			return fmt.Errorf("%w: %s", ErrLinkInherited, dial.canonical)
+		}
+		return nil
+	}
+	if err := b.dialStopped(dial); err != nil {
+		return err
+	}
+	started := time.Now()
+	status := b.basebandConnect(device, basebandPageTimeout, false)
+	elapsed := time.Since(started)
+	if err := b.dialStopped(dial); err != nil {
+		b.logger.Debug("macbridge: dial baseband connect canceled after call",
+			log.String("address", dial.canonical), log.Duration("elapsed", elapsed), log.String("status", iorReturnName(status)))
+		return err
+	}
+	connected := b.deviceIsConnected(device)
+	b.logger.Debug("macbridge: dial baseband connect",
+		log.String("address", dial.canonical), log.String("status", iorReturnName(status)),
+		log.Bool("connected", connected), log.Duration("elapsed", elapsed))
+	if status != 0 || !connected {
+		return fmt.Errorf("%w: IOReturn %d, connected=%t", ErrConnectFirst, status, connected)
+	}
+	b.setLinkOwned(dial.canonical, true)
+	return nil
+}
+
 // beginSDP installs the one in-flight SDP owner and fails a previous dial that
-// was still waiting on it. The OS callback identifies only the device, not the
-// query, so clearing the old owner before starting a new query keeps a late
-// completion from being applied to a newer dial.
-func (b *Bridge) beginSDP(dial *dialState, device objc.ID) {
+// was still waiting on it. Only one own-SDP exchange runs at a time because its
+// L2CAP channel and delegate callbacks are bridge-wide.
+func (b *Bridge) beginSDP(dial *dialState) {
 	b.mu.Lock()
 	old := b.sdpDial
 	b.sdpDial = dial
-	b.sdpDevice = device
 	b.mu.Unlock()
 	if old != nil && old != dial {
 		b.finishDial(old, nil, fmt.Errorf("macbridge: SDP query superseded"))
 	}
 }
 
-func (b *Bridge) clearSDPDial(dial *dialState) {
+// clearSDPDial releases dial's ownership and reports whether it was the owner.
+func (b *Bridge) clearSDPDial(dial *dialState) bool {
 	b.mu.Lock()
-	if b.sdpDial == dial {
-		b.sdpDial = nil
-		b.sdpDevice = 0
+	defer b.mu.Unlock()
+	if b.sdpDial != dial {
+		return false
 	}
-	b.mu.Unlock()
-}
-
-func (b *Bridge) resolveService(device objc.ID) (uint8, error) {
-	uuids, err := b.api.serviceUUIDs()
-	if err != nil {
-		return 0, err
-	}
-	for _, uuid := range uuids {
-		record := b.api.serviceRecord(device, uuid)
-		if record == 0 {
-			continue
-		}
-		channel, err := b.api.rfcommChannelID(record)
-		if err != nil {
-			continue
-		}
-		return channel, nil
-	}
-	return 0, fmt.Errorf("%w: enable Bluetooth in KDE Connect on the phone", ErrNoService)
+	b.sdpDial = nil
+	return true
 }
 
 func (b *Bridge) dialDeviceID(dial *dialState) objc.ID {
@@ -363,47 +496,288 @@ func (b *Bridge) dialDeviceID(dial *dialState) objc.ID {
 	return objc.ID(dial.device)
 }
 
-func (b *Bridge) handleSDPComplete(device objc.ID, status int32) {
-	b.mu.Lock()
-	dial := b.sdpDial
-	expected := b.sdpDevice
-	if dial != nil && expected != 0 && device != 0 && expected != device {
-		// A completion for a superseded device must not touch the current
-		// query; leave its owner in place.
+// sdpMaxAttributeBytes matches the request shape the tested phone stacks
+// answer: the server caps the response to its L2CAP MTU anyway.
+const sdpMaxAttributeBytes uint16 = 0xFFFF
+
+// openSDPChannel starts the own-SDP exchange by opening an L2CAP channel to the
+// peer's SDP server. The request is written once the open completes.
+func (b *Bridge) openSDPChannel(address string, device objc.ID) error {
+	channel, status := b.api.openL2CAPChannel(device, sdpPSM, b.delegate)
+	if channel != 0 {
+		// The async open's channel object can be autoreleased before the
+		// delegate callback, the same lifetime hazard fixed for RFCOMM. Hold it
+		// until the exchange closes; handleL2CAPClosed releases the reference.
+		b.api.cache.retain(channel)
+		b.mu.Lock()
+		b.sdpChannel = channel
 		b.mu.Unlock()
-		b.logger.Debug("macbridge: SDP completion ignored: device mismatch", log.Int("status", int(status)))
-		return
-	}
-	b.sdpDial = nil
-	b.sdpDevice = 0
-	b.mu.Unlock()
-	if dial == nil {
-		b.logger.Debug("macbridge: SDP completion ignored: no active dial", log.Int("status", int(status)))
-		return
-	}
-	b.logger.Debug("macbridge: dial SDP complete",
-		log.String("address", dial.canonical), log.Int("status", int(status)))
-	if err := b.dialStopped(dial); err != nil {
-		b.finishDial(dial, nil, err)
-		return
+		// The open does not complete until a data listener is registered; the
+		// delegate argument alone is not enough (IOBluetoothL2CAPChannel.h).
+		if setStatus := b.api.setL2CAPDelegate(channel, b.delegate); setStatus != 0 {
+			b.closeSDPChannel(address)
+			return fmt.Errorf("macbridge: register L2CAP SDP delegate: %s", iorReturnName(setStatus))
+		}
 	}
 	if status != 0 {
-		b.finishDial(dial, nil, fmt.Errorf("macbridge: SDP query status %d", status))
+		// The open can hand back a channel together with an error; close it so
+		// it cannot poison the next attempt.
+		b.closeSDPChannel(address)
+		return fmt.Errorf("macbridge: open L2CAP SDP channel: %s", iorReturnName(status))
+	}
+	if channel == 0 {
+		return fmt.Errorf("%w: L2CAP SDP open returned no channel", ErrCallbackUnavailable)
+	}
+	b.mu.Lock()
+	b.sdpData = nil
+	b.sdpRecords = &sdp.RecordDecoder{}
+	b.sdpContinuations = 0
+	b.sdpWrote = false
+	b.sdpOpened = false
+	b.sdpTxID++
+	b.mu.Unlock()
+	return nil
+}
+
+// writeSDPRequest encodes and asynchronously writes one ServiceSearchAttribute
+// request. The request buffer stays registered until its write completion.
+func (b *Bridge) writeSDPRequest(txID uint16, continuation []byte) error {
+	encoded, err := sdp.BrowseServicesRequest(txID, sdpMaxAttributeBytes, continuation)
+	if err != nil {
+		return err
+	}
+	b.logger.Debug("macbridge: SDP request",
+		log.Int("bytes", len(encoded)), log.Int("continuation", len(continuation)))
+	request := newWriteRequest(encoded)
+	id, ok := b.writes.add(request)
+	if !ok {
+		return ErrBridgeClosed
+	}
+	b.mu.Lock()
+	channel := b.sdpChannel
+	b.mu.Unlock()
+	if channel == 0 {
+		b.writes.discard(id)
+		return ErrBridgeClosed
+	}
+	if status := b.api.writeL2CAP(channel, request.data, uintptr(id)); status != 0 {
+		b.writes.discard(id)
+		return fmt.Errorf("macbridge: L2CAP SDP write: IOReturn %d", status)
+	}
+	// The radio may still read the buffer after writeAsync returns; keep it
+	// until the write completion or bridge shutdown.
+	b.writes.retire(id)
+	return nil
+}
+
+func (b *Bridge) handleL2CAPOpenComplete(channel objc.ID, status int32) {
+	b.mu.Lock()
+	dial := b.sdpDial
+	expected := b.sdpChannel
+	txID := b.sdpTxID
+	duplicate := b.sdpWrote
+	if dial != nil && expected != 0 && channel == expected {
+		b.sdpWrote = true
+		if status == 0 {
+			b.sdpOpened = true
+		}
+	}
+	b.mu.Unlock()
+	if dial == nil || expected == 0 || channel != expected || duplicate {
+		b.logger.Debug("macbridge: L2CAP SDP open ignored",
+			log.Bool("channel", channel != 0), log.Int("status", int(status)))
 		return
 	}
-	if device == 0 {
-		device = b.dialDeviceID(dial)
+	b.logger.Debug("macbridge: SDP L2CAP open complete", log.Int("status", int(status)))
+	if status != 0 {
+		b.failSDP(dial, fmt.Errorf("macbridge: L2CAP SDP open status %d", status))
+		return
 	}
-	channel, err := b.resolveService(device)
+	if err := b.writeSDPRequest(txID, nil); err != nil {
+		b.failSDP(dial, err)
+	}
+}
+
+// splitSDPPDU cuts one complete SDP PDU (5-byte header plus its parameter
+// length) from L2CAP callback bytes. It returns nil until the PDU is whole.
+func splitSDPPDU(buf []byte) (pdu, rest []byte) {
+	if len(buf) < 5 {
+		return nil, buf
+	}
+	total := 5 + int(binary.BigEndian.Uint16(buf[3:5]))
+	if total > sdp.MaxResponseBytes || len(buf) < total {
+		return nil, buf
+	}
+	// Copy: the caller keeps rest in a buffer that later callbacks append to.
+	return append([]byte(nil), buf[:total]...), append([]byte(nil), buf[total:]...)
+}
+
+func (b *Bridge) handleL2CAPData(channel objc.ID, data []byte) {
+	b.mu.Lock()
+	dial := b.sdpDial
+	if dial == nil || channel != b.sdpChannel {
+		b.mu.Unlock()
+		return
+	}
+	if len(b.sdpData)+len(data) > sdp.MaxResponseBytes {
+		b.mu.Unlock()
+		b.failSDP(dial, fmt.Errorf("%w: SDP response exceeds %d bytes", ErrCallbackUnavailable, sdp.MaxResponseBytes))
+		return
+	}
+	b.sdpData = append(b.sdpData, data...)
+	pdu, rest := splitSDPPDU(b.sdpData)
+	if pdu == nil {
+		b.mu.Unlock()
+		return
+	}
+	b.sdpData = rest
+	txID := b.sdpTxID
+	b.mu.Unlock()
+	b.handleSDPResponse(dial, txID, pdu)
+}
+
+func (b *Bridge) handleSDPResponse(dial *dialState, txID uint16, pdu []byte) {
+	if err := b.dialStopped(dial); err != nil {
+		b.failSDP(dial, err)
+		return
+	}
+	response, err := sdp.DecodeServiceSearchAttributeResponse(pdu)
 	if err != nil {
-		b.logger.Debug("macbridge: dial SDP has no KDE Connect service",
-			log.String("address", dial.canonical), log.Error(err))
-		b.finishDial(dial, nil, err)
+		b.logger.Debug("macbridge: SDP response rejected",
+			log.Int("pdu_id", int(pdu[0])), log.Int("bytes", len(pdu)), log.Error(err))
+		b.failSDP(dial, err)
+		return
+	}
+	b.logger.Debug("macbridge: SDP response",
+		log.Int("attributes", len(response.Attributes)),
+		log.Int("continuation", len(response.ContinuationState)))
+	if response.TransactionID != txID {
+		b.failSDP(dial, fmt.Errorf("%w: response %d, request %d", sdp.ErrTransaction, response.TransactionID, txID))
+		return
+	}
+	b.mu.Lock()
+	if b.sdpDial != dial || b.sdpRecords == nil {
+		b.mu.Unlock()
+		return
+	}
+	if err := b.sdpRecords.Feed(response.Attributes); err != nil {
+		b.mu.Unlock()
+		b.failSDP(dial, err)
+		return
+	}
+	continuations := b.sdpContinuations
+	b.sdpContinuations++
+	b.mu.Unlock()
+
+	if len(response.ContinuationState) > 0 {
+		if continuations >= sdp.MaxContinuations {
+			b.failSDP(dial, fmt.Errorf("%w: more than %d continuation states", sdp.ErrContinuation, sdp.MaxContinuations))
+			return
+		}
+		if err := b.writeSDPRequest(txID, response.ContinuationState); err != nil {
+			b.failSDP(dial, err)
+		}
+		return
+	}
+	uuid, err := serviceUUIDBytes()
+	if err != nil {
+		b.failSDP(dial, err)
+		return
+	}
+	b.mu.Lock()
+	decoder := b.sdpRecords
+	b.mu.Unlock()
+	channel, err := decoder.FindRFCOMMService(uuid)
+	logSDPCompletion(0, time.Since(dial.started), err == nil, channel)
+	if err != nil {
+		if errors.Is(err, sdp.ErrNoService) {
+			err = fmt.Errorf("%w: enable Bluetooth in KDE Connect on the phone", ErrNoService)
+		}
+		b.failSDP(dial, err)
 		return
 	}
 	b.logger.Debug("macbridge: dial SDP resolved service",
 		log.String("address", dial.canonical), log.Int("channel", int(channel)))
-	b.openChannel(dial, device, channel)
+	b.mu.Lock()
+	pendingID := uintptr(b.sdpChannel)
+	b.sdpPendingOpen = dial
+	b.sdpPendingChannel = channel
+	b.sdpPendingID = pendingID
+	b.mu.Unlock()
+	b.closeSDPChannel(dial.canonical)
+	b.clearSDPDial(dial)
+	// openChannel runs from handleL2CAPClosed once the SDP channel is really
+	// closed; starting RFCOMM earlier overlaps two IOBluetooth operations on
+	// the same device and hangs the open.
+}
+
+// failSDP tears down the exchange and publishes the error to the dialing caller.
+func (b *Bridge) failSDP(dial *dialState, err error) {
+	b.closeSDPChannel(dial.canonical)
+	b.clearSDPDial(dial)
+	b.finishDial(dial, nil, err)
+}
+
+// closeSDPChannel requests the native close of the SDP L2CAP channel and
+// registers it with the close-wait set so a same-address dial cannot overlap
+// it. The retain taken at open is released by handleL2CAPClosed.
+func (b *Bridge) closeSDPChannel(address string) {
+	b.mu.Lock()
+	channel := b.sdpChannel
+	opened := b.sdpOpened
+	b.sdpChannel = 0
+	b.sdpOpened = false
+	b.sdpData = nil
+	b.sdpRecords = nil
+	if channel != 0 && opened {
+		id := uintptr(channel)
+		if b.closing[id] == nil {
+			b.closing[id] = make(chan struct{})
+		}
+		b.closingAddr[id] = address
+	}
+	b.mu.Unlock()
+	if channel != 0 {
+		b.api.closeL2CAPChannel(channel)
+	}
+}
+
+// handleL2CAPClosed completes a tracked SDP close and releases the open-time
+// retain. An unexpected close fails the exchange instead of leaving it waiting.
+func (b *Bridge) handleL2CAPClosed(channel objc.ID) {
+	id := uintptr(channel)
+	b.mu.Lock()
+	dial := b.sdpDial
+	wasActive := channel != 0 && b.sdpChannel == channel
+	if wasActive {
+		b.sdpChannel = 0
+		b.sdpOpened = false
+		b.sdpData = nil
+		b.sdpRecords = nil
+	}
+	done := b.closing[id]
+	delete(b.closing, id)
+	delete(b.closingAddr, id)
+	var pending *dialState
+	var pendingChannel uint8
+	if !wasActive && b.sdpPendingID == id {
+		pending = b.sdpPendingOpen
+		pendingChannel = b.sdpPendingChannel
+		b.sdpPendingOpen = nil
+		b.sdpPendingID = 0
+	}
+	b.mu.Unlock()
+	if done != nil {
+		close(done)
+	}
+	b.api.cache.release(channel)
+	if wasActive && dial != nil {
+		b.failSDP(dial, io.EOF)
+		return
+	}
+	if pending != nil {
+		b.openChannel(pending, b.dialDeviceID(pending), pendingChannel)
+	}
 }
 
 func (b *Bridge) openChannel(dial *dialState, device objc.ID, channelID uint8) {
@@ -608,7 +982,14 @@ func (b *Bridge) forgetChannel(id uintptr) bool {
 	b.early.Drop(id)
 	b.mu.Lock()
 	address, device, known := dropChannel(b.conns, b.channels, b.devices, id)
+	closeWait := b.closing[id]
+	delete(b.closing, id)
+	delete(b.closingAddr, id)
 	b.mu.Unlock()
+	if closeWait != nil {
+		// Wake a same-address dial waiting for this native close.
+		close(closeWait)
+	}
 	if known {
 		b.api.cache.release(objc.ID(id))
 	}
@@ -619,6 +1000,96 @@ func (b *Bridge) forgetChannel(id uintptr) bool {
 		b.claims.Release(address, id)
 	}
 	return known
+}
+
+// channelKnown reports whether id is still a retained, live channel. After
+// rfcommChannelClosed runs, forgetChannel releases the object and IOBluetooth
+// may free it, so messaging it afterwards crashes the process (seen when a
+// controller power-off closed the channel just before the link's own close).
+func (b *Bridge) channelKnown(id uintptr) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, known := b.channels[id]
+	return known
+}
+
+// closeIfKnown runs closeFn only while id is still retained. It must run on
+// the run-loop thread, the same thread that processes channel-closed
+// callbacks, so the check cannot race forgetChannel.
+func (b *Bridge) closeIfKnown(id uintptr, closeFn func(objc.ID)) bool {
+	if !b.channelKnown(id) {
+		return false
+	}
+	closeFn(objc.ID(id))
+	return true
+}
+
+// beginChannelClose registers a pending native close for a known channel. It
+// returns nil when the channel is already forgotten (its close callback ran),
+// so the caller does not wait for an event that already happened. The entry is
+// cleared by forgetChannel.
+func (b *Bridge) beginChannelClose(id uintptr, address string) chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, known := b.channels[id]; !known {
+		return nil
+	}
+	if existing := b.closing[id]; existing != nil {
+		return existing
+	}
+	done := make(chan struct{})
+	b.closing[id] = done
+	b.closingAddr[id] = address
+	return done
+}
+
+// clearChannelClose drops a registration whose close was never posted.
+func (b *Bridge) clearChannelClose(id uintptr) {
+	b.mu.Lock()
+	delete(b.closing, id)
+	delete(b.closingAddr, id)
+	b.mu.Unlock()
+}
+
+// waitChannelClose blocks until a prior channel to address finished closing.
+// Starting SDP/open while IOBluetooth is still tearing down the previous
+// channel makes the new open time out.
+func (b *Bridge) waitChannelClose(ctx context.Context, address string) error {
+	for {
+		b.mu.Lock()
+		var closeWait chan struct{}
+		for id, channelAddress := range b.closingAddr {
+			if channelAddress != address {
+				continue
+			}
+			if pending := b.closing[id]; pending != nil {
+				closeWait = pending
+				break
+			}
+		}
+		b.mu.Unlock()
+		if closeWait == nil {
+			return nil
+		}
+		select {
+		case <-closeWait:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-b.loop.Done():
+			return ErrBridgeClosed
+		}
+	}
+}
+
+// awaitChannelClose waits, bounded, for a pending native close of address.
+// The error is only diagnostic: the dial error is already the real failure.
+func (b *Bridge) awaitChannelClose(address string) {
+	ctx, cancel := context.WithTimeout(context.Background(), b.closeTimeout)
+	defer cancel()
+	if err := b.waitChannelClose(ctx, address); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		b.logger.Debug("macbridge: close wait ended",
+			log.String("address", address), log.Error(err))
+	}
 }
 
 func (b *Bridge) handleData(channel objc.ID, data []byte) {
@@ -712,12 +1183,20 @@ func (b *Bridge) retireDial(dial *dialState) {
 }
 
 func (b *Bridge) cleanupDial(dial *dialState) {
+	b.mu.Lock()
+	if b.sdpPendingOpen == dial {
+		b.sdpPendingOpen = nil
+		b.sdpPendingID = 0
+	}
+	b.mu.Unlock()
 	b.closeDialChannel(dial)
 	b.releaseDialDevice(dial)
 }
 
 func (b *Bridge) closeDialChannel(dial *dialState) {
-	b.clearSDPDial(dial)
+	if b.clearSDPDial(dial) {
+		b.closeSDPChannel(dial.canonical)
+	}
 	b.clearOpenDial(dial)
 	if channel := objc.ID(dial.takeChannel()); channel != 0 {
 		known := b.forgetChannel(uintptr(channel))
@@ -949,6 +1428,10 @@ func (b *Bridge) startAsyncWrite(id uint64, channel uintptr, request *writeReque
 		b.completeWrite(id, 0)
 		return
 	}
+	if !b.channelKnown(channel) {
+		b.writes.fail(id, net.ErrClosed)
+		return
+	}
 	status := b.api.cache.sendInt32(objc.ID(channel), "writeAsync:length:refcon:",
 		unsafe.Pointer(&request.data[0]), uint16(len(request.data)), uintptr(id))
 	if status != 0 {
@@ -969,7 +1452,7 @@ func (b *Bridge) Close() error {
 		// Wake blocked writes before tearing down the loop; their callbacks may
 		// never arrive once the radio or run loop is gone.
 		b.writes.close(net.ErrClosed)
-		b.cancelPendingDials()
+		sdpChannel, dialChannels := b.cancelPendingDials()
 
 		b.mu.Lock()
 		conns := make([]*RFCOMMConn, 0, len(b.conns))
@@ -992,14 +1475,43 @@ func (b *Bridge) Close() error {
 			_ = conn.Close()
 		}
 
+		// Native closes owed to cancelled pending dials. They run inside the
+		// loop job below while the loop lives; only a dead loop gets the
+		// inline cleanup cancelDial already falls back to.
+		closePendingNative := func() {
+			for _, channel := range dialChannels {
+				b.api.closeChannel(channel)
+			}
+			if sdpChannel != 0 {
+				b.api.closeL2CAPChannel(sdpChannel)
+			}
+		}
+
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		select {
 		case <-b.loop.Done():
+			closePendingNative()
 		default:
-			_ = b.loop.PostWait(ctx, func() {
+			// Register every channel close before requesting it so the wait
+			// below can observe the native close callbacks. Forgetting a
+			// channel before its callback leaves a stale DLC in bluetoothd and
+			// the next open hangs until the radio is cycled.
+			b.mu.Lock()
+			for _, id := range channels {
+				if b.closing[id] == nil {
+					b.closing[id] = make(chan struct{})
+				}
+			}
+			waits := make([]chan struct{}, 0, len(b.closing))
+			for _, wait := range b.closing {
+				waits = append(waits, wait)
+			}
+			b.mu.Unlock()
+
+			_ = b.loop.Post(func() {
+				closePendingNative()
 				for _, id := range channels {
 					b.api.closeChannel(objc.ID(id))
-					b.forgetChannel(id)
 				}
 				if notification != 0 {
 					b.api.cache.sendVoid(objc.ID(notification), "unregister")
@@ -1007,13 +1519,26 @@ func (b *Bridge) Close() error {
 				if record != 0 && handle != 0 && b.api.removeService != nil {
 					b.api.removeService(handle)
 				}
+				// Remove the power observers while still on the loop thread,
+				// before the delegate below can be released.
+				b.stopPowerWatch()
 			})
+			for _, wait := range waits {
+				select {
+				case <-wait:
+				case <-ctx.Done():
+				case <-b.loop.Done():
+				}
+			}
 		}
 		cancel()
 
 		if err := b.loop.Close(); err != nil {
 			b.logger.Warn("macbridge: run loop shutdown", log.Error(err))
 		} else {
+			// The notification centre does not retain its observer, so the
+			// power registration must be gone before the delegate release.
+			b.stopPowerWatch()
 			b.api.cache.release(b.delegate)
 			// The loop is stopped, so the record cannot be in use. Release the
 			// reference retained when it was published; if the loop did not
@@ -1056,18 +1581,34 @@ func (b *Bridge) Close() error {
 }
 
 // cancelPendingDials fails any attempt still waiting on SDP or RFCOMM during
-// shutdown and closes the channel it may already have opened.
-func (b *Bridge) cancelPendingDials() {
+// shutdown. It returns the channels whose native close is still owed; the
+// caller issues those closes, on the run-loop thread while the loop lives —
+// the same thread cleanupDial uses for a cancelled dial. Sending them from
+// this goroutine races IOBluetooth callbacks delivered on the loop thread.
+func (b *Bridge) cancelPendingDials() (sdpChannel objc.ID, dialChannels []objc.ID) {
 	b.mu.Lock()
 	var dials []*dialState
 	if b.sdpDial != nil {
 		dials = append(dials, b.sdpDial)
 		b.sdpDial = nil
-		b.sdpDevice = 0
 	}
 	if b.openDial != nil {
 		dials = append(dials, b.openDial)
 		b.openDial = nil
+	}
+	sdpChannel = b.sdpChannel
+	sdpOpened := b.sdpOpened
+	b.sdpChannel = 0
+	b.sdpOpened = false
+	b.sdpData = nil
+	b.sdpRecords = nil
+	if sdpChannel != 0 && sdpOpened {
+		// Register the close so Bridge.Close can wait for its callback, the
+		// same way it waits for installed RFCOMM channels.
+		id := uintptr(sdpChannel)
+		if b.closing[id] == nil {
+			b.closing[id] = make(chan struct{})
+		}
 	}
 	b.mu.Unlock()
 	for _, dial := range dials {
@@ -1075,11 +1616,12 @@ func (b *Bridge) cancelPendingDials() {
 			_ = conn.Close()
 		}
 		if channel := objc.ID(dial.takeChannel()); channel != 0 {
-			b.api.closeChannel(channel)
+			dialChannels = append(dialChannels, channel)
 		}
 		dial.finish(nil, ErrBridgeClosed)
 		b.retireDial(dial)
 	}
+	return sdpChannel, dialChannels
 }
 
 type darwinChannel struct {
@@ -1139,10 +1681,35 @@ func (c *darwinChannel) WriteChunk(p []byte, done <-chan struct{}, deadline time
 
 func (c *darwinChannel) CloseChannel() error {
 	c.closeOnce.Do(func() {
-		_ = c.bridge.loop.Post(func() {
-			c.bridge.forgetChannel(c.id)
-			c.bridge.api.closeChannel(objc.ID(c.id))
-		})
+		c.bridge.mu.Lock()
+		address := c.bridge.channels[c.id]
+		c.bridge.mu.Unlock()
+		closeWait := c.bridge.beginChannelClose(c.id, address)
+		if err := c.bridge.loop.Post(func() {
+			// Issue the close while the retained channel/device are still held;
+			// the rfcommChannelClosed callback (or the timeout fallback below)
+			// runs forgetChannel, which releases them and wakes the waiter.
+			c.bridge.closeIfKnown(c.id, c.bridge.api.closeChannel)
+		}); err != nil {
+			if closeWait != nil {
+				c.bridge.clearChannelClose(c.id)
+			}
+			return
+		}
+		if closeWait == nil {
+			return
+		}
+		timer := time.NewTimer(c.bridge.closeTimeout)
+		defer timer.Stop()
+		select {
+		case <-closeWait:
+		case <-c.bridge.loop.Done():
+		case <-timer.C:
+			// The callback was lost. Release the channel on the loop thread if
+			// it is still alive; keeping references is safer than a possible
+			// use-after-free when the loop is gone.
+			_ = c.bridge.loop.Post(func() { c.bridge.forgetChannel(c.id) })
+		}
 	})
 	return nil
 }

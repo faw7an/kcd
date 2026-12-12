@@ -75,8 +75,11 @@ type Manager struct {
 	available bool
 	// ownerPresent tracks the current platform service owner. ownerGen
 	// invalidates an in-flight Register that completes after a loss/return.
-	ownerPresent  bool
-	ownerGen      uint64
+	ownerPresent bool
+	ownerGen     uint64
+	// lastDialError is the class label (status.go dialErrorClass) of the most
+	// recent failed Connect dial; empty after a successful dial. Guarded by mu.
+	lastDialError string
 	watchStarted  bool
 	watchCancel   func()
 	reregistering bool
@@ -85,6 +88,7 @@ type Manager struct {
 	lifecycleCancel   context.CancelFunc
 	retryBase         time.Duration
 	unregisterTimeout time.Duration
+	closeSettle       time.Duration
 
 	done chan struct{}
 }
@@ -109,6 +113,7 @@ func NewManager(adapter string, settle, payloadIdle time.Duration, logger log.Lo
 		lifecycleCancel:   lifecycleCancel,
 		retryBase:         200 * time.Millisecond,
 		unregisterTimeout: 2 * time.Second,
+		closeSettle:       defaultLinkCloseSettle,
 	}
 	backend, err := newPlatform(adapter, logger, m.deliverConn, publishIncoming...)
 	if err != nil {
@@ -161,6 +166,13 @@ func (m *Manager) Available() bool {
 	return !m.closed && m.available
 }
 
+// defaultLinkCloseSettle bounds how long Close holds links open at shutdown.
+// Android parses our identity on its server thread after sending its own;
+// closing the link before that parse finishes aborts the handshake and
+// wedges its accept loop for ~30 s, which then masquerades as a failed
+// restart. Matches the settle the hardware tests use before closing.
+const defaultLinkCloseSettle = 3 * time.Second
+
 // Close unregisters the profile and closes all links.
 func (m *Manager) Close() error {
 	m.mu.Lock()
@@ -198,6 +210,13 @@ func (m *Manager) Close() error {
 		case wait <- nil:
 		default:
 		}
+	}
+	if len(links) > 0 {
+		settle := m.closeSettle
+		if settle <= 0 {
+			settle = defaultLinkCloseSettle
+		}
+		time.Sleep(settle)
 	}
 	for _, link := range links {
 		_ = link.Close()
@@ -260,6 +279,7 @@ func (m *Manager) Connect(ctx context.Context, address string) (*Link, error) {
 	m.mu.Unlock()
 
 	if err := m.platform.Dial(ctx, address); err != nil {
+		m.recordDialError(err)
 		m.removePending(address)
 		return nil, err
 	}
@@ -267,10 +287,13 @@ func (m *Manager) Connect(ctx context.Context, address string) (*Link, error) {
 	select {
 	case link := <-wait:
 		if link == nil {
+			m.recordDialErrorClass("closed")
 			return nil, fmt.Errorf("bluetooth: connection to %s closed", address)
 		}
+		m.recordDialErrorClass("")
 		return link, nil
 	case <-ctx.Done():
+		m.recordDialError(ctx.Err())
 		m.mu.Lock()
 		if m.pending[address] == wait {
 			delete(m.pending, address)

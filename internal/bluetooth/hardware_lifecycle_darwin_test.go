@@ -5,7 +5,6 @@ package bluetooth
 import (
 	"bufio"
 	"context"
-	"fmt"
 	"net"
 	"os"
 	"strings"
@@ -32,7 +31,14 @@ func openHardwareLifecycle(t *testing.T) *hardwareLifecycle {
 	if err != nil {
 		t.Fatalf("capture macbridge callbacks: %v", err)
 	}
-	bridge, err := macbridge.Open(log.Nop(), nil)
+	bridgeLogger := log.Nop()
+	if os.Getenv("KCD_BT_HW_DEBUG") == "1" {
+		// Stage logs (SDP, L2CAP, RFCOMM open) attribute a hung Dial.
+		if debugLogger, err := log.New("debug"); err == nil {
+			bridgeLogger = debugLogger
+		}
+	}
+	bridge, err := macbridge.Open(bridgeLogger, nil)
 	if err != nil {
 		capture.stop(t)
 		t.Fatalf("open bridge: %v", err)
@@ -198,5 +204,5 @@ func requireHardwareOptIn(t *testing.T) {
 }
 
 func hardwareReminder() string {
-	return fmt.Sprintf("clean slate before this run: phone Bluetooth off/on; force-stop KDE Connect; Mac Bluetooth off/on")
+	return "clean slate before this run: phone Bluetooth off/on; force-stop KDE Connect; Mac Bluetooth off/on"
 }

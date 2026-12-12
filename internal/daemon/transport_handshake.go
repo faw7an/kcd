@@ -108,18 +108,61 @@ func (env *transportEnv) HandleBluetoothConnection(ctx context.Context, conn *tr
 		// its deadline and join it before the deferred deadline clear runs;
 		// otherwise the goroutine outlives the connection setup.
 		_ = conn.SetWriteDeadline(time.Now())
-		<-writeErr
+		// Only a completed write leaves a peer-side parse to protect; a
+		// failed write means the phone never received our identity.
+		if werr := <-writeErr; werr == nil {
+			settleBluetoothHandshake(ctx)
+		}
 		return err
 	}
 	if err := <-writeErr; err != nil {
 		return fmt.Errorf("failed to send bluetooth identity: %w", err)
 	}
+	// Shutdown cancelled ctx after the exchange but before establishment:
+	// settle so the caller does not close the link before the peer finishes
+	// parsing, instead of starting session loops on a dead context.
+	if err := ctx.Err(); err != nil {
+		settleBluetoothHandshake(ctx)
+		return err
+	}
+	// Both identities are on the wire now. Android's Bluetooth server thread
+	// parses our identity after sending its own; if the caller closes the
+	// channel before that parse finishes, the read hits EOF and Android
+	// abandons its accept loop until the app restarts. Hold the link briefly
+	// on every post-exchange failure so the peer can finish first.
 	peerCert, err := validateBluetoothPeerIdentity(env.localID, peerBody, expectedPeerID)
 	if err != nil {
+		settleBluetoothHandshake(ctx)
 		return err
 	}
 	conn.SetPeerCert(peerCert)
-	return env.finishConnection(ctx, conn, *peerBody, peerCert, manual)
+	if err := env.finishConnection(ctx, conn, *peerBody, peerCert, manual); err != nil {
+		settleBluetoothHandshake(ctx)
+		return err
+	}
+	return nil
+}
+
+// bluetoothHandshakeFailureSettle is how long a failed Bluetooth handshake
+// stays open after the identity exchange so the peer can finish parsing our
+// identity before the caller closes the channel.
+const bluetoothHandshakeFailureSettle = 3 * time.Second
+
+// bluetoothHandshakeFailureSettleDuration is the settle actually waited;
+// tests in this package shorten it, production keeps the const above.
+var bluetoothHandshakeFailureSettleDuration = bluetoothHandshakeFailureSettle
+
+// settleBluetoothHandshake holds the link for the failure settle.
+// It must ignore ctx cancellation: shutdown cancels ctx, and honouring
+// that here would close the link before the peer finishes parsing.
+func settleBluetoothHandshake(ctx context.Context) {
+	duration := bluetoothHandshakeFailureSettleDuration
+	if duration <= 0 {
+		return
+	}
+	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), duration)
+	defer cancel()
+	<-settleCtx.Done()
 }
 
 // validateBluetoothPeerIdentity authenticates the peer's certificate from its

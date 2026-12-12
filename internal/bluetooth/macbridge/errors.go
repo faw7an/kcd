@@ -32,6 +32,21 @@ var (
 	// ErrIncomingDuplicate reports an incoming address that already has a
 	// live channel.
 	ErrIncomingDuplicate = errors.New("macbridge: incoming address already has a live channel")
+	// ErrLinkRefresh reports that an ACL link inherited from another client
+	// could not be torn down before this bridge's first dial.
+	ErrLinkRefresh = errors.New("macbridge: Bluetooth link refresh failed")
+
+	// ErrLinkInherited reports that the device's ACL link was opened by
+	// another client after the pre-dial refresh; dialing over it hangs.
+	ErrLinkInherited = errors.New("macbridge: Bluetooth link opened by another client")
+
+	// ErrConnectFirst reports that the Bluetooth baseband link could not be
+	// established before service discovery, so no SDP/RFCOMM work was started.
+	ErrConnectFirst = errors.New("macbridge: Bluetooth baseband connection failed")
+	// ErrDialTimeout reports that the Bluetooth dial did not complete. If it
+	// repeats, IOBluetooth is in a stuck session state that only a Mac
+	// Bluetooth power cycle clears (see docs/MACOS_TESTING.md).
+	ErrDialTimeout = errors.New("macbridge: Bluetooth dial timed out; toggle Mac Bluetooth off/on if this repeats")
 	// ErrPowerWatchUnsupported reports that macOS controller power and system
 	// sleep/wake transitions have no verified non-polling source in the daemon
 	// launch context. The watcher still reports the measured initial state.
