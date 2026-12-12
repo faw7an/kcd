@@ -80,6 +80,11 @@ type BluetoothStatusDevice struct {
 	Name      string `json:"name,omitempty"`
 	Paired    bool   `json:"paired"`
 	Connected bool   `json:"connected"`
+	// LinkOwned is optional and additive: when present (true) the daemon
+	// opened the ACL link (or successfully dialled over it) rather than
+	// inheriting a link opened by another client. Omitted when false, which
+	// is the case on backends that do not track link ownership.
+	LinkOwned bool `json:"linkOwned,omitempty"`
 }
 
 // BluetoothStatusResponse is the daemon-owned Bluetooth transport snapshot.
@@ -93,6 +98,11 @@ type BluetoothStatusResponse struct {
 	Devices   []BluetoothStatusDevice `json:"devices"`
 	Note      string                  `json:"note,omitempty"`
 	Error     string                  `json:"error,omitempty"`
+	// LastDialError is optional and additive: a class label for the most
+	// recent failed Bluetooth dial (for example "timeout" or "not_paired"),
+	// never raw error text. Omitted when no dial has failed since the last
+	// successful one.
+	LastDialError string `json:"lastDialError,omitempty"`
 }
 
 // Request is sent from the client to the local daemon.

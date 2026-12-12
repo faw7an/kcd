@@ -40,15 +40,17 @@ func TestBluetoothStatusDecode(t *testing.T) {
 		}
 		response := ipc.Response{OK: true}
 		response.Data, _ = json.Marshal(ipc.BluetoothStatusResponse{
-			Enabled:   true,
-			Available: true,
-			Backend:   "BlueZ",
-			PowerOn:   true,
+			Enabled:       true,
+			Available:     true,
+			Backend:       "BlueZ",
+			PowerOn:       true,
+			LastDialError: "timeout",
 			Devices: []ipc.BluetoothStatusDevice{{
 				Address:   "AA:BB:CC:DD:EE:FF",
 				Name:      "Pixel",
 				Paired:    true,
 				Connected: true,
+				LinkOwned: true,
 			}},
 		})
 		serverErr <- json.NewEncoder(conn).Encode(response)
@@ -68,6 +70,9 @@ func TestBluetoothStatusDecode(t *testing.T) {
 	}
 	if status.Devices[0].Address != "AA:BB:CC:DD:EE:FF" || !status.Devices[0].Paired {
 		t.Fatalf("device = %+v", status.Devices[0])
+	}
+	if !status.Devices[0].LinkOwned || status.LastDialError != "timeout" {
+		t.Fatalf("optional dial fields lost: device=%+v lastDialError=%q", status.Devices[0], status.LastDialError)
 	}
 	if err := <-serverErr; err != nil {
 		t.Fatal(err)

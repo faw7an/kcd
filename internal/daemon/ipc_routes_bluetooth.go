@@ -52,6 +52,7 @@ func (env *transportEnv) bluetoothStatusResponse(ctx context.Context) ipc.Respon
 		response.Backend = status.Backend
 	}
 	response.PowerOn = status.PowerOn
+	response.LastDialError = bluetoothDialErrorClass(status.LastDialError)
 	response.Devices = make([]ipc.BluetoothStatusDevice, 0, len(status.Devices))
 	for _, device := range status.Devices {
 		response.Devices = append(response.Devices, ipc.BluetoothStatusDevice{
@@ -59,6 +60,7 @@ func (env *transportEnv) bluetoothStatusResponse(ctx context.Context) ipc.Respon
 			Name:      device.Name,
 			Paired:    device.Paired,
 			Connected: device.Connected,
+			LinkOwned: device.LinkOwned,
 		})
 	}
 	// The manager already sorts, but clients rely on stable ordering even if a
@@ -73,4 +75,20 @@ func (env *transportEnv) bluetoothStatusResponse(ctx context.Context) ipc.Respon
 		response.Note = "Bluetooth controller is powered off"
 	}
 	return jsonOK(response)
+}
+
+// bluetoothDialErrorClass accepts only a bare class label. Raw wrapped errors
+// contain spaces, punctuation and peer addresses, so anything else is dropped
+// rather than forwarded: status is readable on the primary socket by any local
+// client, and a backend mis-populating the field must not leak peer data.
+func bluetoothDialErrorClass(class string) string {
+	if len(class) == 0 || len(class) > 32 {
+		return ""
+	}
+	for _, r := range class {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' && r != '-' {
+			return ""
+		}
+	}
+	return class
 }

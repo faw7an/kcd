@@ -97,6 +97,29 @@ func TestRenderBluetoothListTable(t *testing.T) {
 	}
 }
 
+func TestRenderBluetoothListShowsOptionalDialFields(t *testing.T) {
+	var out bytes.Buffer
+	if err := renderBluetoothList(&out, &ipc.BluetoothStatusResponse{
+		Enabled:       true,
+		Available:     true,
+		Backend:       "IOBluetooth",
+		PowerOn:       true,
+		LastDialError: "not_paired",
+		Devices: []ipc.BluetoothStatusDevice{
+			{Address: "AA:BB:CC:DD:EE:FF", Name: "Pixel", Paired: true, Connected: true, LinkOwned: true},
+			{Address: "11:22:33:44:55:66", Paired: true, Connected: false},
+		},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	for _, want := range []string{"Last dial error: not_paired", "LINK-OWNED"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("output missing %q:\n%s", want, text)
+		}
+	}
+}
+
 func TestRenderBluetoothListJSON(t *testing.T) {
 	var out bytes.Buffer
 	status := &ipc.BluetoothStatusResponse{

@@ -81,8 +81,9 @@ func TestBluetoothStatusEnabledAndSorted(t *testing.T) {
 			PowerOn:   true,
 			Devices: []bluetooth.PairedDevice{
 				{Address: "BB:BB:BB:BB:BB:BB", Name: "Tablet", Paired: true},
-				{Address: "AA:AA:AA:AA:AA:AA", Name: "Phone", Paired: true, Connected: true},
+				{Address: "AA:AA:AA:AA:AA:AA", Name: "Phone", Paired: true, Connected: true, LinkOwned: true},
 			},
+			LastDialError: "not_paired",
 		},
 	}
 	handler := bluetoothStatusHandler(&transportEnv{cfg: cfg, logger: log.Nop(), bluetooth: fake})
@@ -102,6 +103,32 @@ func TestBluetoothStatusEnabledAndSorted(t *testing.T) {
 	}
 	if status.Devices[0].Name != "Phone" || !status.Devices[0].Paired || !status.Devices[0].Connected {
 		t.Fatalf("device fields lost: %+v", status.Devices[0])
+	}
+	if !status.Devices[0].LinkOwned {
+		t.Fatalf("device link ownership lost: %+v", status.Devices[0])
+	}
+	if status.LastDialError != "not_paired" {
+		t.Fatalf("last dial error = %q, want not_paired", status.LastDialError)
+	}
+}
+
+func TestBluetoothStatusDropsRawDialErrorText(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Bluetooth.Enabled = true
+	fake := &fakeBluetoothManager{
+		status: bluetooth.Status{
+			Backend:       "test-backend",
+			Available:     true,
+			PowerOn:       true,
+			Devices:       []bluetooth.PairedDevice{},
+			LastDialError: "dial AA:BB:CC:DD:EE:FF: permission denied",
+		},
+	}
+	handler := bluetoothStatusHandler(&transportEnv{cfg: cfg, logger: log.Nop(), bluetooth: fake})
+
+	status := decodeBluetoothStatus(t, handler.HandleRequest(ipc.Request{Command: ipc.CmdBluetoothStatus}))
+	if status.LastDialError != "" {
+		t.Fatalf("raw dial error leaked as %q, want dropped", status.LastDialError)
 	}
 }
 

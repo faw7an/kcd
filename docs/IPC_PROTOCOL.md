@@ -326,11 +326,17 @@ starts a timer, or publishes an event.
 | `devices` | array | OS-bonded devices, sorted by address |
 | `note` | string (optional) | Why a disabled or unavailable transport has no devices |
 | `error` | string (optional) | Transport error detail when one is available |
+| `lastDialError` | string (optional, additive) | Class label of the most recent failed Bluetooth dial, e.g. `"timeout"`, `"not_paired"`, `"not_power_on"`, `"link_refresh"`, `"ambiguous_service"`, `"unsupported"`, `"closed"`, `"canceled"`, or `"failed"`. Omitted when no dial has failed since the last successful one. Never raw error text, so it contains no addresses or error messages |
 
 Each `devices` entry has `address`, `name`, `paired`, and `connected`. `paired`
 is the OS Bluetooth bond; it is separate from KDE Connect pairing and does not
 mean the peer is trusted by kcd. `connected` is the OS link state, not a KCD
-session.
+session. A device may also carry `linkOwned` (bool, optional, additive): when
+present and true, the daemon opened the ACL link (or successfully dialled over
+it) rather than inheriting a link opened by another client. It is omitted when
+false, which is current behaviour on backends that do not track link ownership
+(including Linux). Both optional fields are additive: older clients ignore
+them, and their absence has the same meaning as before this revision.
 
 A disabled transport, or an enabled transport with no manager, returns
 `ok: true` with `enabled`/`available` set accordingly, an explanatory `note`,

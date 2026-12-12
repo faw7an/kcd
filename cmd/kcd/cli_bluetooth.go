@@ -117,23 +117,51 @@ func renderBluetoothList(w io.Writer, status *ipc.BluetoothStatusResponse, asJSO
 			note = "Bluetooth transport is unavailable; LAN remains active"
 		}
 		fmt.Fprintln(w, note+".")
+		renderLastDialError(w, status)
 		return nil
 	}
 	if len(status.Devices) == 0 {
 		fmt.Fprintln(w, "No paired OS Bluetooth devices found.")
 		fmt.Fprintln(w, "Bond the phone in the OS first (bluetoothctl on Linux, System Settings on macOS).")
+		renderLastDialError(w, status)
 		return nil
 	}
 	if status.Note != "" {
 		fmt.Fprintf(w, "Note: %s.\n\n", status.Note)
 	}
+	renderLastDialError(w, status)
+	// The link-owned column appears only when a device reports it, so output
+	// for backends that never track link ownership stays unchanged.
+	showLinkOwned := false
+	for _, device := range status.Devices {
+		if device.LinkOwned {
+			showLinkOwned = true
+			break
+		}
+	}
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	if showLinkOwned {
+		fmt.Fprintln(tw, "ADDRESS\tNAME\tPAIRED\tCONNECTED\tLINK-OWNED")
+		for _, device := range status.Devices {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+				device.Address, orDash(device.Name), yesNo(device.Paired), yesNo(device.Connected), yesNo(device.LinkOwned))
+		}
+		return tw.Flush()
+	}
 	fmt.Fprintln(tw, "ADDRESS\tNAME\tPAIRED\tCONNECTED")
 	for _, device := range status.Devices {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
 			device.Address, orDash(device.Name), yesNo(device.Paired), yesNo(device.Connected))
 	}
 	return tw.Flush()
+}
+
+// renderLastDialError prints the optional dial-failure class only when the
+// daemon reported one, keeping output stable for older daemons and backends.
+func renderLastDialError(w io.Writer, status *ipc.BluetoothStatusResponse) {
+	if status.LastDialError != "" {
+		fmt.Fprintf(w, "Last dial error: %s\n", status.LastDialError)
+	}
 }
 
 func yesNo(value bool) string {

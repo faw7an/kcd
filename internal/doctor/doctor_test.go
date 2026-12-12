@@ -34,7 +34,9 @@ func TestDoctorUsesSelectedConfigPath(t *testing.T) {
 	if got := configuredTCPPort(path); got != 1740 {
 		t.Fatalf("configuredTCPPort(%q) = %d, want 1740", path, got)
 	}
-	check := checkBluetoothPath(path, "test", func(context.Context, string) error { return nil })
+	check := checkBluetoothPath(path, "test", func(context.Context, string) (bluetooth.Status, error) {
+		return bluetooth.Status{PowerOn: true}, nil
+	})
 	if !check.Pass || check.Name != "Bluetooth (test)" {
 		t.Fatalf("selected-config Bluetooth check = %+v, want passing test backend", check)
 	}
@@ -43,9 +45,9 @@ func TestDoctorUsesSelectedConfigPath(t *testing.T) {
 func TestCheckBluetoothDisabledDoesNotProbe(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Bluetooth.Enabled = false
-	check := checkBluetoothConfig(cfg, "BlueZ", func(context.Context, string) error {
+	check := checkBluetoothConfig(cfg, "BlueZ", func(context.Context, string) (bluetooth.Status, error) {
 		t.Fatal("probe called while Bluetooth is disabled")
-		return nil
+		return bluetooth.Status{}, nil
 	})
 	if !check.Pass {
 		t.Fatalf("disabled check = %+v, want passing", check)
@@ -55,42 +57,81 @@ func TestCheckBluetoothDisabledDoesNotProbe(t *testing.T) {
 func TestCheckBluetoothUnsupportedIsOptional(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Bluetooth.Enabled = true
-	check := checkBluetoothConfig(cfg, "IOBluetooth", func(context.Context, string) error {
-		return fmt.Errorf("%w: IOBluetooth transport is not implemented on macOS yet", bluetooth.ErrUnsupported)
+	check := checkBluetoothConfig(cfg, "IOBluetooth", func(context.Context, string) (bluetooth.Status, error) {
+		return bluetooth.Status{}, fmt.Errorf("%w: IOBluetooth framework unavailable", bluetooth.ErrUnsupported)
 	})
 	if check.Pass || !check.Optional {
 		t.Fatalf("unsupported check = %+v, want optional non-failure", check)
 	}
-	if !strings.Contains(check.Name, "IOBluetooth") || !strings.Contains(check.Detail, "not implemented") {
+	if !strings.Contains(check.Name, "IOBluetooth") || !strings.Contains(check.Detail, "framework unavailable") {
 		t.Fatalf("unsupported check = %+v, want backend and reason", check)
 	}
 }
 
-func TestCheckBluetoothDarwinReportsOutgoingOnly(t *testing.T) {
+func TestCheckBluetoothDarwinReportsPowerAndPairedCount(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Bluetooth.Enabled = true
-	check := checkBluetoothConfig(cfg, "IOBluetooth", func(context.Context, string) error { return nil })
-	if !check.Pass || !strings.Contains(check.Detail, "outgoing-only") {
-		t.Fatalf("Bluetooth doctor check = %+v, want passing outgoing-only status", check)
+	check := checkBluetoothConfig(cfg, "IOBluetooth", func(context.Context, string) (bluetooth.Status, error) {
+		return bluetooth.Status{
+			Backend: "IOBluetooth",
+			PowerOn: true,
+			Devices: []bluetooth.PairedDevice{
+				{Address: "AA:BB:CC:DD:EE:FF", Paired: true},
+				{Address: "11:22:33:44:55:66", Paired: true},
+				{Address: "77:88:99:AA:BB:CC", Paired: false},
+			},
+		}, nil
+	})
+	if check.Name != "Bluetooth (IOBluetooth)" {
+		t.Fatalf("check name = %q, want Bluetooth (IOBluetooth)", check.Name)
+	}
+	if !check.Pass || !strings.Contains(check.Detail, "powered on") || !strings.Contains(check.Detail, "2 paired") || !strings.Contains(check.Detail, "outgoing-only") {
+		t.Fatalf("Bluetooth doctor check = %+v, want passing power/count/outgoing-only detail", check)
 	}
 }
 
-// A macOS build that still reports an unsupported transport must stay
-// optional and non-green: compilation is not evidence that the IOBluetooth
-// permission and RFCOMM paths work, so doctor must not imply they were
-// validated. This is replaced by real status output only once the backend and
-// its native test matrix exist.
+func TestCheckBluetoothPoweredOffFails(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Bluetooth.Enabled = true
+	check := checkBluetoothConfig(cfg, "IOBluetooth", func(context.Context, string) (bluetooth.Status, error) {
+		return bluetooth.Status{
+			PowerOn: false,
+			Devices: []bluetooth.PairedDevice{{Address: "AA:BB:CC:DD:EE:FF", Paired: true}},
+		}, nil
+	})
+	if check.Pass || check.Optional || !strings.Contains(check.Detail, "powered off") || !strings.Contains(check.Detail, "1 paired") {
+		t.Fatalf("powered-off check = %+v, want required failure with power/count detail", check)
+	}
+}
+
+func TestCheckBluetoothPermissionFailureNamesRemedy(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Bluetooth.Enabled = true
+	check := checkBluetoothConfig(cfg, "IOBluetooth", func(context.Context, string) (bluetooth.Status, error) {
+		return bluetooth.Status{}, errors.New("bluetooth: IOBluetooth: permission denied for paired devices")
+	})
+	if check.Pass || check.Optional {
+		t.Fatalf("permission check = %+v, want required failure", check)
+	}
+	if !strings.Contains(check.Detail, "permission denied") || !strings.Contains(check.Detail, "Privacy & Security > Bluetooth") {
+		t.Fatalf("permission check detail = %q, want cause plus remedy", check.Detail)
+	}
+}
+
+// An unsupported macOS transport must stay optional and non-green: naming the
+// IOBluetooth backend is not evidence that its permission and RFCOMM paths
+// work, so doctor must not imply they were validated.
 func TestCheckBluetoothDarwinUnsupportedStaysUnvalidated(t *testing.T) {
 	for _, adapter := range []string{"", "hci9"} {
 		t.Run("adapter="+adapter, func(t *testing.T) {
 			cfg := config.Defaults()
 			cfg.Bluetooth.Enabled = true
 			cfg.Bluetooth.Adapter = adapter
-			check := checkBluetoothConfig(cfg, "IOBluetooth", func(_ context.Context, gotAdapter string) error {
+			check := checkBluetoothConfig(cfg, "IOBluetooth", func(_ context.Context, gotAdapter string) (bluetooth.Status, error) {
 				if gotAdapter != adapter {
 					t.Fatalf("probe adapter = %q, want %q", gotAdapter, adapter)
 				}
-				return fmt.Errorf("%w: IOBluetooth transport is not implemented on macOS yet", bluetooth.ErrUnsupported)
+				return bluetooth.Status{}, fmt.Errorf("%w: IOBluetooth framework unavailable", bluetooth.ErrUnsupported)
 			})
 			if check.Name != "Bluetooth (IOBluetooth)" {
 				t.Fatalf("check name = %q, want the IOBluetooth backend name", check.Name)
@@ -111,8 +152,8 @@ func TestCheckBluetoothDarwinUnsupportedStaysUnvalidated(t *testing.T) {
 func TestCheckBluetoothProbeErrorFails(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Bluetooth.Enabled = true
-	check := checkBluetoothConfig(cfg, "BlueZ", func(context.Context, string) error {
-		return errors.New("adapter missing")
+	check := checkBluetoothConfig(cfg, "BlueZ", func(context.Context, string) (bluetooth.Status, error) {
+		return bluetooth.Status{}, errors.New("adapter missing")
 	})
 	if check.Pass || check.Optional {
 		t.Fatalf("probe error check = %+v, want required failure", check)
