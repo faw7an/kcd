@@ -41,7 +41,7 @@ which is how the [projects in Community](#community) are built.
 | **Digitizer** | Virtual drawing tablet and stylus input emulation via uinput |
 | **Event Hooks** | Run direct commands on daemon events without external watchers |
 | **D-Bus Adapter** | Optional compatibility bridge (`kcd dbus`) for KDE Plasma widgets |
-| **Bluetooth** | Experimental RFCOMM transport (opt-in). Linux uses BlueZ, macOS uses IOBluetooth; the macOS path is implemented but not yet validated on native hardware. Tested with Android peers only. |
+| **Bluetooth** | Experimental RFCOMM transport (opt-in). Linux uses BlueZ, macOS uses IOBluetooth (outgoing-only); the macOS path is validated on one Android phone so far. Tested with Android peers only. |
 | **Auto-reconnect** | Paired devices reconnect automatically after dropping |
 
 Discovery is dual-mode: **UDP broadcast** (port 1716) and **mDNS/Zeroconf** (`_kdeconnect._udp`), so `kcd` works on both simple home networks and restricted environments (corporate Wi-Fi, Docker, university networks) where broadcast packets are dropped.
@@ -58,10 +58,11 @@ permission; this path and Retina-coordinate alignment still need live testing.
 Digitizer input and remote unlocking are not supported on macOS. Notifications
 cannot be closed or replaced. Pairing and broad plugin interoperability still
 need live KDE Connect device verification; see [macOS testing](docs/MACOS_TESTING.md).
-Bluetooth is implemented on macOS but has not been validated against a native
-Mac and a real Android phone; see the
-[macOS Bluetooth test matrix](docs/review/macos-bluetooth-transport/MACOS_TEST_MATRIX.md)
-before relying on it. LAN remains the fallback.
+Bluetooth on macOS is validated against one Android phone (outgoing dials,
+in-process reconnects, daemon restarts); broader device coverage is still
+pending — see the
+[macOS Bluetooth test matrix](docs/review/macos-bluetooth-transport/MACOS_TEST_MATRIX.md).
+LAN remains the fallback.
 
 > [!NOTE]
 > Broadcast is on demand: it runs during `kcd pair` (listen mode) and while a paired device is offline so it can find the host again, then stops. The UDP/mDNS **listener** and mDNS advertisement stay always-on, so paired devices reconnect automatically via remembered addresses at ~0% idle CPU.
@@ -457,13 +458,17 @@ kcd connect AA:BB:CC:DD:EE:FF          # converted to a Bluetooth dial
 kcd pair --bluetooth AA:BB:CC:DD:EE:FF # connect, then pair
 ```
 
-The macOS Bluetooth backend is implemented but not yet validated on native
-hardware or a real phone. It is outgoing-only: phone-initiated RFCOMM is not
-accepted until the bond-before-data ordering is proven. The daemon retains the
-Bluetooth manager and platform owner watcher when profile registration fails,
-so a later service/owner return can resume paired reconnects without a restart.
-macOS power transitions (Bluetooth off/on, sleep/wake) may still require a
-daemon restart until Phase 6 recovery is verified. LAN remains preferred by
+The macOS Bluetooth backend is validated on one Android phone for outgoing
+dials, in-process reconnects, and daemon restarts. It is outgoing-only:
+phone-initiated RFCOMM is not accepted until the bond-before-data ordering
+is proven. The daemon retains the Bluetooth manager and platform owner
+watcher when profile registration fails, so a later service/owner return
+can resume paired reconnects without a restart. Controller power-state
+changes (Bluetooth off/on) are handled in-process; sleep/wake recovery is
+not yet verified. Before the first dial of each daemon start to a device,
+the bridge closes an inherited ACL link and opens its own, which also
+drops that phone's other Bluetooth profiles once (never after a controller
+power cycle, when no inherited link can exist). LAN remains preferred by
 default (`bluetooth.prefer = "lan"`), with Bluetooth as the fallback. See
 `packaging/kcd.example.toml` for the full settings and the
 [macOS Bluetooth test matrix](docs/review/macos-bluetooth-transport/MACOS_TEST_MATRIX.md)

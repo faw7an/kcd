@@ -562,3 +562,87 @@ Final requested checks after the test-only logger update passed:
 `go build ./...`, `GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go vet
 ./internal/bluetooth/...`, `go test ./internal/bluetooth/...`, and
 `git diff --check`.
+
+## Root cause of the phone-side failures: aborted identity handshake — 2026-12-12
+
+Captured unfiltered phone logcat (`adb logcat -b all -v threadtime`) beside each
+hardware run (itel RS4, KDE Connect pid-scoped tag `BTLinkProvider/Server`).
+
+1. **Certificate-less identity.** The hardware tests built their identity with
+   `NewIdentityPacket` (no `certificate` field). The phone logged
+   `Received identity packet`, then `CertificateException ... inStream is empty`
+   from `SslHelper.parseCertificate` (`ServerRunnable.connect`), then
+   `Exception thrown, removing socket` and `Bluetooth Server error`.
+2. **Closing too early.** After the certificate fix the tests still closed the
+   channel immediately after reading the phone's identity. The phone's server
+   thread then read EOF (`JSON input:` empty, `ConnectionMultiplexer: bt socket
+   closed, read return: -1`) and logged the same `Bluetooth Server error`.
+3. **Consequence.** After that error the phone's RFCOMM server stops accepting
+   at the app level: the Bluetooth stack still completes the RFCOMM mux and DLC
+   (`RFCOMM_CreateConnection ... is_server=1`) but no `Received connection`
+   appears, so no mux version frame is ever sent and our identity write times
+   out waiting for credit. The app accepted again roughly 30 s later (or after
+   a restart), producing the success/fail/success alternation seen earlier.
+   This explains the long-standing "one exchange per app restart" pattern and
+   confirms the earlier abort-wedge hypothesis (H-wedge) with phone evidence.
+4. **Fix and result.** Tests now send an identity with a certificate
+   (`hardware_identity_darwin_test.go`) and stay open 3 s after the exchange.
+   After one radio cycle and an app restart, `TestHardwareRepeatSessions/single
+   bridge` passed **5 of 5** sessions in one process with no radio cycle between
+   them; the phone logged `Received identity packet` / `Link Added` each time.
+   The real daemon was never affected because it sends a certificate and keeps
+   the link open.
+
+### Remaining Mac-side defect (separate from the phone wedge)
+
+With the phone healthy, a hang still occurs **in the Mac's SDP L2CAP open (PSM
+1)**: debug logs end at `dial SDP L2CAP query start` and never show
+`SDP L2CAP open complete`; the phone log shows no L2CAP connection request, so
+the Mac does not transmit. Observed:
+
+- single Bridge, 5 sessions: pass x5.
+- new Bridge per iteration (one process): pass, FAIL, pass, FAIL (and in another
+  run pass, pass, FAIL). A pass always followed a failed (cancelled) attempt.
+- next process after a clean single-Bridge run: FAIL on the first dial, even
+  after `closeConnection` teardown (ACL false, connect-first succeeded).
+- a Mac radio cycle clears it for exactly the next Bridge.
+
+So the leftover state is not the ACL link and not the phone; a Bridge teardown
+or process exit that finishes cleanly leaves bluetoothd state that blocks the
+next client's L2CAP open, while the cancel path of a hung open clears it.
+
+## Cold-start hang characterised (2026-12-12, second pass)
+
+Evidence from `log stream` (bluetoothd + test process), phone logcat, and the
+real daemon:
+
+- **Healthy session** (first dial after a radio cycle): client sends
+  `CBClassicMsgIdOpenL2CAPChannel`; bluetoothd logs `handleOpenL2CAPChannel psm 1`
+  then `OI_L2CAP_Connect PSM=1` and the exchange completes in ~100 ms.
+- **Hung dial** (same code, later or in a new process): bluetoothd also receives
+  the request, creates the endpoint and runs `OI_L2CAP_Connect PSM=1`, security
+  enforcement completes (`state ENCRYPTED, key is sufficient`), and then nothing
+  follows. The phone accepts the L2CAP connection at its stack (`l2c_csm
+  send_config_req real_psm 0x1`) but never receives the request data; no
+  `bt_sdp` response build appears. The L2CAP configuration/open does not
+  complete, so our `l2capChannelOpenComplete` never fires.
+- The hang is not the SDP request size: a request for only attributes
+  0x0001/0x0004 (no oversized PBAP attribute, 0 phone-side `exceeds
+  SDP_MAX_ATTR_LEN` errors) hangs identically.
+- Cancelling the hung open and redialing in the same process does not clear it
+  (3 of 3 runs). A phone Bluetooth toggle or a Mac radio cycle clears it.
+- **Daemon:** a single daemon process reconnected over Bluetooth at startup
+  (`auto-reconnect succeeded`, attempt 1). Restarting the daemon (new process)
+  then failed the first dial with the 15 s timeout in 2 of 3 starts; the third
+  start hit a transient `device is not paired in macOS Bluetooth settings` from
+  the IOBluetooth paired-device list.
+- After a phone Bluetooth toggle, KDE Connect on the phone does not re-register
+  its Bluetooth server until the app restarts (`RFCOMM service not found` from
+  SDP), independent of the Mac.
+- A single Bridge completed 5 of 5 sessions earlier the same day; new Bridge or
+  process per session fails intermittently. So in-process reconnects work and
+  cold starts after another client used the link do not.
+
+Not established: why bluetoothd's L2CAP connect for a new client stalls after a
+previous client session ended. No private API is used and no in-code workaround
+(retry, short timeout, teardown) cleared it.

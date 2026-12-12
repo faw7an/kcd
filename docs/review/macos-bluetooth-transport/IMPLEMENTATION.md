@@ -1424,3 +1424,297 @@ resolved to channel 4. The daemon's remaining connect timeout is therefore in
 `openRFCOMMChannelAsync` or the 15 s budget, not service discovery. The next
 checks are a direct probe open on channel 4 and daemon debug-stage logs; no
 native transport row is passed yet.
+
+## Connect-first baseband step implemented (2026-12-10)
+
+Implements the proposal in
+[`CONNECT_FIRST_PROPOSAL.md`](CONNECT_FIRST_PROPOSAL.md) inside the production
+dial path.
+
+- `runtimeAPI.openBasebandConnection` wraps the SDK-verified synchronous
+  overload `openConnection:withPageTimeout:authenticationRequired:` (nil
+  target, 16,000 HCI slots = 10 s, authentication disabled because the OS bond
+  already authenticated the link).
+- `Bridge.ensureBaseband` runs between the OS-pair check and SDP in
+  `startDial`. It skips the selector when `isConnected` is already true, checks
+  cancellation before and after the synchronous call, and fails with
+  `ErrConnectFirst` on a nonzero `IOReturn` or when `isConnected` is still
+  false. Status 0 alone is not treated as a link.
+- `Bridge` holds the two IOBluetooth calls as seams bound in `Open`, so the
+  decision logic is testable without a radio.
+- `TestHardwareConnectFirst` now exercises `ensureBaseband` instead of its own
+  inline copy of the selector call.
+
+Checks actually run (macOS arm64, Go 1.27.4):
+
+- `gofmt -l .` clean; `go vet ./...` pass; `CGO_ENABLED=0 go build ./...` pass.
+- `CGO_ENABLED=0 go test ./internal/bluetooth/...` pass.
+- `CGO_ENABLED=1 go test -p 1 -race -count=1 ./...` pass.
+- `golangci-lint run ./internal/bluetooth/...` has no new issues (two
+  pre-existing ones remain: a `staticcheck` S1039 in
+  `hardware_lifecycle_darwin_test.go` and `unparam` on the unused `delegate`
+  parameter of `logDelegateDiagnostics`).
+
+Not run: native hardware checks. The paired phone was not visible in this
+session (`blueutil --paired` empty, `adb devices` empty), so the
+connect-first-from-disconnected and already-connected repetitions with mux
+version/credit exchange remain for the user's Mac.
+
+## Close-completion tracking (2026-12-11)
+
+Implemented the close-ordering fix suggested by the 2026-12-09 native review:
+
+- `CloseChannel` now keeps the retained IOBluetooth channel/device alive while
+  issuing the native close, waits (3 s bound) for `rfcommChannelClosed`, and
+  falls back to forgetting the channel on the loop thread only on timeout.
+- A pending close is registered in `Bridge.closing`; `Dial` waits for a prior
+  close to the same address before starting SDP, so opens cannot overlap a
+  closing channel.
+- Unit coverage in `close_wait_darwin_test.go`.
+
+Checks: gofmt, vet, build, full `-race` suite and Bluetooth lint pass (two
+pre-existing lint findings remain). Hardware repetitions still show the
+intermittent phone-side mux failure: of the latest three back-to-back runs, one
+passed and two failed after RFCOMM open; earlier disconnected-start runs passed
+twice with `ensureBaseband` establishing the link. Details in `bridge.md`.
+
+## SDP-cache workstreams: E1 and WS-F (2026-12-11)
+
+Per the decision in `bridge.md` and
+[`docs/plans/macos-bluetooth-sdp-cache.md`](../../plans/macos-bluetooth-sdp-cache.md):
+
+### E1 / WS-E: SDP-completion diagnostics
+
+`handleSDPComplete` now logs one sanitized line per completion:
+
+```text
+macbridge: sdp complete status=<IOReturn> elapsed_ms=<n> kde_uuid_present=<bool> rfcomm_channel=<n>
+```
+
+`elapsed_ms` is measured from the dial start; the line contains no addresses,
+names or descriptions. `resolveService` now distinguishes "no KDE Connect
+service record" from "record present but no RFCOMM channel" so `kde_uuid_present`
+is meaningful. Native run against the paired itel RS4 (KDE Connect restarted
+immediately before, channel possibly rotated):
+
+```text
+macbridge: sdp complete status=0 elapsed_ms=0 kde_uuid_present=true rfcomm_channel=4
+```
+
+`elapsed_ms=0` cannot be a live over-air SDP query, so this is macOS serving its
+cached database; the dial then failed waiting for the phone version frame. The
+phone's accept-time channel line was not retained in logcat, so the
+resolved-vs-actual channel comparison remains for the user's next run. Earlier
+runs showed the same dial passing immediately after a Mac radio cycle with the
+phone untouched.
+
+### WS-F: IOBluetooth SDK header review
+
+[`SDP_API_REVIEW.md`](SDP_API_REVIEW.md) records the header facts: there is no
+documented public API to invalidate cached SDP records, `performSDPQuery:` is
+the only documented refresh, `closeConnection` is documented only as
+synchronous baseband teardown, and
+`openL2CAPChannelAsync:withPSM:delegate:` plus the optional
+`IOBluetoothL2CAPChannelDelegate` selectors are documented for an own-SDP
+client over PSM 1.
+
+Checks after the E1 change: `gofmt -l .` clean, `go vet ./...`,
+`CGO_ENABLED=0 go build ./...`, and
+`CGO_ENABLED=1 go test -p 1 -race -count=1 ./internal/bluetooth/...` all pass.
+
+## WS-G: own SDP client (2026-12-11)
+
+Implemented per `docs/plans/macos-bluetooth-sdp-cache.md`.
+
+### Pure-Go package `internal/bluetooth/sdp`
+
+- Encodes ServiceSearchAttributeRequest for one 128-bit service UUID and the
+  ProtocolDescriptorList attribute, including continuation state.
+- Decodes ServiceSearchAttributeResponse (one attribute-list byte count, list,
+  continuation state), follows continuations with a cap, and extracts the
+  RFCOMM channel from the protocol descriptor list.
+- Bounded data-element parser (response size, element count, nesting depth,
+  continuation bytes/count); malformed input returns typed errors
+  (`ErrMalformed`, `ErrPDU`, `ErrTransaction`, `ErrContinuation`,
+  `ErrPeerError`).
+- Table tests with hand-built fixtures plus a fuzz target. The decoder was
+  corrected after a real server response showed the response carries a single
+  attribute-list length field (matching AOSP `sdp_server.cc`), not the two
+  fields in the first fixture design.
+
+### Darwin half in `macbridge`
+
+- Own SDP over L2CAP PSM 1 replaces `performSDPQuery:` in `startDial` (single
+  path, no fallback): synchronous `openL2CAPChannelSync:withPSM:delegate:`,
+  `setDelegate:` (the SDK documents the open cannot complete without a data
+  listener), bounded request/continuation exchange, and close tracked through
+  the existing close-wait set so a same-address dial cannot overlap it.
+- Delegate methods `l2capChannelOpenComplete:status:`,
+  `l2capChannelData:data:length:`, `l2capChannelClosed:` and
+  `l2capChannelWriteComplete:refcon:status:` are registered and their
+  encodings logged (`v@:@i`, `v@:@^vQ`, `v@:@`, `v@:@^vi`).
+- `SplitSDPPDU` reassembles a PDU that arrives in fragments; every length is
+  capped at `sdp.MaxResponseBytes`.
+
+### Hardware evidence and open blocker
+
+On the paired itel RS4 after a Mac Bluetooth power cycle, the L2CAP channel,
+delegate, write and data callbacks all work and a wildcard reference request is
+answered normally. The KDE Connect UUID request, however, receives an SDP
+ErrorResponse with code 0x0003 (invalid syntax) from the phone, while
+equivalent 16-bit-UUID requests succeed on the same connection. The itel's SDP
+server is therefore rejecting the 128-bit UUID search pattern specifically; the
+cause is not established and is not claimed. The TECNO and Realme were
+unreachable at Bluetooth baseband during this run, so the cross-stack check is
+still pending.
+
+Because the own-SDP path is now the only dial path, `connect --bluetooth` to
+the itel currently fails at this SDP request until the phone-side rejection is
+understood. LAN is unaffected. Do not claim Bluetooth verified.
+
+Checks: `gofmt -l .` clean, `go vet ./...`, CGO-disabled Linux and Darwin
+arm64/amd64 builds, full `CGO_ENABLED=1 go test -p 1 -race -count=1 ./...`, and
+`golangci-lint run ./internal/bluetooth/...` with 0 issues.
+
+## Browse-and-filter own SDP (2026-12-11)
+
+Implemented `docs/plans/macos-bluetooth-sdp-cache.md` §8 (H1-H4).
+
+- `internal/bluetooth/sdp`: generalized request encoder
+  (`BrowseServicesRequest` for PublicBrowseRoot 0x1002 with attribute range
+  0x0000-0xFFFF), incremental `RecordDecoder` across continuation PDUs,
+  `FindRFCOMMService` with `ErrNoService`/`ErrAmbiguousService`, and correct SDP
+  data-element type descriptors plus data-element attribute IDs. The two type
+  bugs explained the earlier phone ErrorResponse 0x0003.
+- `macbridge`: browse request wired into `startDial`; RFCOMM open runs only
+  after the SDP L2CAP close callback; L2CAP close tracking on every exit;
+  bounded close wait in `Bridge.Close`; symbolic IOReturn names; `ErrDialTimeout`
+  with the documented radio-reset recovery.
+- Hardware on the itel RS4: a real 208 ms SDP query resolved the KDE UUID and
+  channel 4, the full mux exchange passed, and `TestHardwareProtocolExchange`
+  received the peer identity (first time). Repeatability still fails after the
+  first session: L2CAP open and close callbacks stop arriving until a Mac
+  Bluetooth power cycle. That is the open session-state blocker, not request
+  encoding.
+
+## Repeat-session experiment (2026-12-11)
+
+Implemented X0-X4 from `docs/plans/macos-bluetooth-sdp-cache.md` §9:
+
+- X0: PacketLogger/HCI-snoop capture recipe in `internal/bluetooth/HARDWARE_TESTING.md`.
+- X1: opt-in `TestHardwareRepeatSessions` (single bridge / new bridge per
+  iteration / proactive teardown) and `run_recovery_ladder.sh`.
+- X2: `TeardownAddress` baseband teardown test hook using the documented
+  disconnect notification.
+- X3: `ErrAmbiguousService` kept; the error lists channel and record handle.
+- X4: audit only; daemon shutdown already awaits Bluetooth close callbacks.
+
+Hardware result: s single 4.8 s exchange passed, then iteration 2 failed at the
+identity write in the single-bridge variant; the new-bridge variant failed at
+Dial; the proactive-teardown variant, run alone, also passed once and failed on
+iteration 2. No variant recovers a second session. Per the plan's decision
+tree: keep the Bluetooth link long-lived, keep LAN primary, document the
+limit, and use the X0 captures for an Apple Feedback. The §6 acceptance is not
+met.
+
+## M1-M4: Bridge teardown diff, lifecycle experiments, daemon check (2026-12-12)
+
+Implemented plan §10 tasks M1-M4 on the itel RS4 (hardware rules: KDE Connect
+restarted on the phone, ~45 s wait, one experiment per Mac radio cycle).
+
+- **M1 (diff + fix):** `Bridge.Close`'s pending-dial cleanup sent native
+  channel closes from the caller's goroutine; they now run inside Close's
+  run-loop job (inline only if the loop is already dead, matching
+  `cancelDial`). The incoming-notification unregister path was already
+  correct per the SDK header (the object is invalid after `unregister`, so
+  no release follows). A second defect found while running M2: cancelling a
+  never-opened SDP L2CAP channel registered a closing wait whose callback
+  never arrives, blocking every later dial to that address on the Bridge
+  forever. `closeSDPChannel`/`cancelPendingDials` now track whether the SDP
+  open completed (`sdpOpened`) and register the wait only then. Fake tests
+  cover Close with a pending SDP dial and the opened-state hygiene.
+- **M2 (experiments):** new opt-in tests (`hardware_bridge_lifecycle_darwin_test.go`)
+  and `run_bridge_lifecycle.sh`. Results in `HARDWARE_TESTING.md`: clean exit,
+  SIGKILL, and never-dialed clean close all leave the next client's first SDP
+  open hanging; a 15 s pause after a clean close avoids it, but a cancelled
+  hung dial re-poisons the same Bridge even after a 20 s wait. Variant (c)
+  was not run (see the table note there).
+- **M3 (daemon):** real daemon (temp XDG sandbox, copied config/state):
+  first start auto-connected over Bluetooth; phone Bluetooth drop/restore
+  reconnected in-process with no dial timeouts; after a daemon restart the
+  connect attempt timed out with `ErrDialTimeout`.
+- **M4 (handshake safety):** `HandleBluetoothConnection` already sent our
+  identity before validating the peer's. Added a 3 s settle
+  (`bluetoothHandshakeFailureSettle`) before returning post-exchange
+  handshake errors, so the caller's close cannot abort Android's identity
+  parse the way the early-close test bug did.
+
+Automated checks: gofmt clean, vet clean, Linux/Darwin/arm64 builds,
+`CGO_ENABLED=1 go test -p 1 -race -count=1 ./...` exit 0 (45 packages),
+Bluetooth+daemon lint 0 issues.
+
+Open decision for review: a restarted daemon's first Bluetooth dial can hang
+until a Mac Bluetooth toggle, and same-Bridge retries do not heal it (M2e).
+Options: document the toggle (done in `docs/MACOS_TESTING.md`) or reopen the
+Bridge after an `ErrDialTimeout` in the platform layer. The §6 acceptance
+(5 consecutive across daemon restarts without a radio cycle) is not met.
+
+## Final wiring (A-E, 2026-12-12)
+
+Per `docs/plans/macos-bluetooth-wiring.md`, after the link-refresh fix
+(Claude) made daemon restarts pass 5/5 on the itel RS4. Decisions D1-D5
+applied: refresh is default behaviour (no config key), no silent retries
+inside macbridge, outgoing-only, no polling/private APIs, LAN primary.
+
+- **A. Shutdown settle:** the handshake failure settle now survives ctx
+  cancellation (`WithoutCancel` + own timeout) and also covers the
+  read-error-after-write and post-exchange-cancel paths; successful
+  handshakes skip it. Timing tests added. (Manager.Close also settles 3 s
+  before closing established links.)
+- **B. Reconnect policy:** `bluetooth.ClassifyDialError` maps typed errors
+  to actions. Link-refresh/inherited failures retry quietly at debug;
+  ambiguous-service warns once per cause naming both channels; not-paired/
+  not-powered exits the loop until the availability handler fires (backoff
+  not consumed). Defaults unchanged; the 2 s initial backoff vs ~30 s phone
+  wedge tradeoff is recorded in `docs/PERFORMANCE.md`.
+- **C. Power recovery:** `IOBluetoothHostControllerPoweredOn/OffNotification`
+  verified empirically on the default `NSNotificationCenter` (retained
+  default controller required; dedicated non-main loops do not receive it).
+  Power-off fails pending dials with `ErrNotPowerOn` and clears link
+  ownership; power-on resumes via the existing availability path. A daemon
+  smoke (radio cycle with daemon running) showed pause/resume working,
+  but end-to-end BT reconnect after the cycle did not complete within
+  ~2.5 min of retries (refresh vs. the phone re-raising the ACL) — plan §3
+  row 4 stays user acceptance. Sleep/wake is not wired or claimed.
+  **Correction (later same day):** with LAN physically off (Mac Wi-Fi
+  power off, restored after) and the device persisted as a Bluetooth
+  target, the daemon reconnected over Bluetooth after **4/4** Mac
+  controller power cycles with no daemon restart, zero dial timeouts or
+  refresh errors, and no crashes (the earlier power-off SIGSEGV is fixed
+  by Claude's `channelKnown` gate). The earlier smoke failures were LAN
+  preemption (at power-off the disconnect path chooses the LAN loop
+  because BT is unavailable at that instant; LAN then wins and excludes
+  BT) plus a persisted `transport=tcp` device never being a BT startup
+  target — not the power watcher. Refresh is also now bounded to one
+  teardown per availability generation (power-on bumps the generation);
+  after a power cycle no refresh runs at all (`powerCycled`).
+- **D. Surface:** doctor names `Bluetooth (IOBluetooth)` with measured
+  power/paired-count and permission remedy text; `bluetooth.status` gained
+  additive `lastDialError` (class label only, sanitized) and per-device
+  `linkOwned` (darwin-filled, omitted when false; absent on Linux); CLI
+  prints them only when present; IPC docs/schema updated. KCDBar compat:
+  both fields are optional — absence means unknown/none, not an error.
+- **E. Cleanup/docs:** stale-open experiment test removed; `TeardownAddress`
+  documented as the product mechanism behind link refresh; README,
+  AGENTS Known Gaps, ARCHITECTURE, example config comments, and
+  MACOS_TESTING updated (validated on one Android phone; refresh
+  profile-drop caveat; ~40 s rule after failed/killed attempts).
+
+Verification: gofmt clean, vet (host + linux) clean, full golangci-lint
+0 issues, `CGO_ENABLED=1 go test -p 1 -race -count=1 ./...` exit 0
+(45 packages), integration tests pass, Linux arm + darwin arm64 builds
+pass, `go mod tidy` clean. Hardware in this round: protocol exchange ×5
+sequential new processes passed attempt 1 each; daemon restarts ×3
+(sandbox) connected attempt 1 with zero timeouts; radio-cycle smoke
+showed C pause/resume but no completed BT reconnect (above). Plan §3
+acceptance rows remain for the user; nothing here claims them.

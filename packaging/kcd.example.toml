@@ -42,10 +42,13 @@
 # ─── Bluetooth ────────────────────────────────────────────────────────────────
 
 # EXPERIMENTAL: optional RFCOMM transport. Linux uses BlueZ's Profile1 API;
-# macOS uses the IOBluetooth backend, which is implemented but not yet
-# validated on native hardware or against a real Android phone. Bluetooth can
-# drop and reconnect under some adapters/phones; keep LAN enabled as the
-# fallback while evaluating it. Android is the only tested peer platform.
+# macOS uses the IOBluetooth backend (outgoing-only), validated on one Android
+# phone so far. On macOS, before the first dial of each daemon start to a
+# device whose link another client left open, the bridge closes that link
+# and opens its own, dropping the phone's other Bluetooth profiles once.
+# Bluetooth can drop and reconnect under some
+# adapters/phones; keep LAN enabled as the fallback. Android is the only
+# tested peer platform.
 #
 # The OS bond and KCD pairing are separate. Pair and trust the phone in the
 # host's Bluetooth settings first (bluetoothctl on Linux, System Settings on

@@ -336,6 +336,11 @@ service startup/scanning but no server/multiplexer activity. See the newest
 
 ### Mux and baseband follow-up — 2026-12-09
 
+Connect-first baseband establishment is now implemented in the production dial
+path (`ensureBaseband` before SDP, `ErrConnectFirst` on failure) with unit
+coverage; see the 2026-12-10 bridge entry. Native connect-first repetitions with
+the paired phone remain unrun.
+
 Later native tests advanced beyond that protocol-test result. A valid mux
 version reply did not receive credit in Step 2. A version-plus-credit test
 timed out during Dial in the disconnected-state attempt. `TestHardwareConnectFirst`
@@ -347,3 +352,65 @@ See `docs/review/macos-bluetooth-transport/NATIVE_FINDINGS.md` and the latest
 control and connect-first from a confirmed disconnected state. The latest
 execution shell reported zero paired Bluetooth devices and zero ADB devices,
 so those hardware checks remain pending.
+
+### Reconnect reliability update (2026-12-11)
+
+Close-completion tracking is implemented in `internal/bluetooth/macbridge`
+(native close waits for `rfcommChannelClosed` with a 3 s fallback; a same-address
+dial waits for the prior close). All automated checks including the full `-race`
+suite pass. Hardware repetitions with the itel RS4 remain intermittent: the
+phone completes the mux exchange in some runs and sends no version/credit frames
+or closes immediately in others. See the newest `bridge.md` entry.
+
+### Own-SDP implementation and blocker (2026-12-11)
+
+WS-G is implemented: `internal/bluetooth/sdp` plus L2CAP PSM 1 own-SDP in
+`macbridge`, replacing `performSDPQuery:`. L2CAP transport and callbacks work
+on hardware, but the phone's SDP server returns ErrorResponse 0x0003 for the
+128-bit KDE Connect UUID request while 16-bit requests succeed. Bluetooth
+connects therefore fail until that is understood; LAN is unaffected. See the
+newest `bridge.md` entry and `docs/review/macos-bluetooth-transport/IMPLEMENTATION.md`.
+
+### Browse-and-filter own SDP (2026-12-11)
+
+Own SDP now uses the browse-and-filter request (PublicBrowseRoot + full attribute
+range) with a streaming record decoder. Hardware on the itel RS4: real SDP query
+(208 ms) resolved channel 4 and the full mux identity exchange passed, including
+`TestHardwareProtocolExchange`. Repeat opens still hang in IOBluetooth until a
+Mac Bluetooth power cycle; `ErrDialTimeout` now names that recovery. All
+automated checks pass. See the newest `bridge.md` entry.
+
+### Repeat-session experiment (2026-12-11)
+
+X0-X4 from the SDP-cache plan are implemented (capture recipe, repeat-session
+hardware test + ladder script, teardown test hook, audit). Hardware shows one
+clean Bluetooth exchange per Mac radio cycle; no teardown or bridge variant
+recovers a second session. Conclusion recorded in `bridge.md`: keep the link
+long-lived, LAN primary, document the macOS limit, captures ready for Apple
+Feedback.
+
+### M1-M4 Mac Bridge teardown (2026-12-12)
+
+The phone-side wedge is solved (certificate identity + settle in tests; the
+daemon always sent a certificate). Single-Bridge repeat sessions pass 5/5.
+Remaining defect is Mac-side: after a clean Bridge close, process exit, or
+SIGKILL, the next client's first SDP L2CAP open hangs until it settles
+(≥15 s pause helps only before any dial) or the Mac radio cycles; a cancelled
+hung dial re-poisons the same Bridge. M1 fixes (loop-thread pending closes;
+never-opened SDP channels no longer register a closing wait) and an M4
+handshake settle are in. Real-daemon check (M3): in-process reconnect works,
+first dial after restart times out. Decision pending in `bridge.md`
+(document toggle vs Bridge reopen on `ErrDialTimeout`); §6 across-restart
+acceptance not met. Nothing committed.
+
+### Final wiring A-E done (2026-12-12)
+
+Plan `docs/plans/macos-bluetooth-wiring.md` executed: A handshake shutdown
+settle (cancellation-proof), B reconnect error classification
+(`ClassifyDialError`), C controller power on/off recovery via
+IOBluetoothHostController notifications (sleep/wake unverified; daemon
+smoke showed pause/resume but no completed post-cycle reconnect), D doctor/
+`bluetooth.status` surface (`lastDialError`, `linkOwned` additive), E
+cleanup/docs. Link refresh ships as default (D1 decision; drops other
+phone profiles once — user OK still pending per bridge). Plan §3 hardware
+acceptance is the user's to run. Nothing committed.

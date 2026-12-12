@@ -191,6 +191,51 @@ Connect version. Earlier Phase 0 results are in
 [IMPLEMENTATION.md](review/macos-bluetooth-transport/IMPLEMENTATION.md); they do
 not include RFCOMM, incoming, MTU, or sleep/wake passes.
 
+**SDP cache recovery:** KDE Connect assigns a new RFCOMM channel when it
+restarts, but macOS `bluetoothd` can keep serving its earlier SDP records. A
+dial then fails at once with `KDE Connect RFCOMM service not found`, or hangs
+opening a channel the phone no longer listens on. The IOBluetooth headers
+document no public way to invalidate that cache
+([SDP_API_REVIEW.md](review/macos-bluetooth-transport/SDP_API_REVIEW.md)). Until
+an own-SDP client ships, recover by toggling Mac Bluetooth off/on (System
+Settings, or `blueutil --power 0` then `blueutil --power 1`) and retrying. Do
+not unpair and re-pair as a workaround: that discards the OS bond. `kcd` logs
+one `macbridge: sdp complete` line per query (status, elapsed ms, whether the
+KDE Connect UUID was present, resolved channel) so the Mac's view can be
+compared with the channel the phone logs when it starts listening.
+
+**Daemon restart:** a long-lived daemon reconnects over Bluetooth in-process
+(drop and restore the phone's Bluetooth and it reconnects with no radio
+cycle). A restarted daemon's first dial can hang at the SDP L2CAP open:
+`bluetoothd` hands over the previous client's ACL link in a state where the
+open is accepted but L2CAP configuration never completes. To clear that,
+the bridge refreshes an inherited link before the first dial of each
+daemon start to that device: if the link is up and this bridge did not open
+it, the bridge closes it once (at most one teardown per availability
+generation; if another client keeps the link up anyway, the dial fails
+fast with a typed error instead of hanging) so the dial opens its own
+link. After a controller power cycle no refresh runs, because no previous
+client's link can survive one. Note the refresh closes the device's link
+for **every** profile (e.g. audio) on that phone. If a restarted daemon
+still logs repeated `Bluetooth dial timed out` errors, toggle Mac
+Bluetooth off/on once and retry. Shutdown settles briefly before closing
+links so a handshake in flight is not aborted on the phone.
+
+**Phone side:** after toggling the phone's Bluetooth off/on, restart KDE
+Connect on the phone before expecting a reconnect: toggling phone Bluetooth
+does not re-register its Bluetooth server, so dials fail with
+`KDE Connect RFCOMM service not found` until the app restarts. This is
+independent of the Mac-side restart hang above.
+
+**Power and failed-attempt timing:** controller power off/on is handled
+in-process (pending dials fail with `ErrNotPowerOn`; reconnects resume when
+the controller powers back on) — sleep/wake recovery is not yet verified.
+After a failed attempt or a daemon killed mid-handshake, wait ~40 s before
+judging a restart: the phone's accept loop needs ~30 s to recover. One
+exception: unpairing and re-pairing at the OS level while the Bluetooth
+profile stays registered does not fire the availability transition that
+respawns a paused reconnect loop; restart the daemon in that case.
+
 ### Bluetooth native preflight — 2026-12-07
 
 ADB 37.0.3 is installed, but its local server cannot bind under the managed

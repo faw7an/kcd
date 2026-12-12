@@ -164,8 +164,10 @@ When a device is discovered via UDP/mDNS, the daemon dials out to the device's T
 
 Bluetooth is an experimental, opt-in second transport (`[bluetooth] enabled =
 true`). Linux uses BlueZ's `org.bluez.Profile1` D-Bus API; macOS uses
-IOBluetooth. The macOS backend is implemented but has not been validated on
-native hardware or a real Android phone, so keep treating it as experimental.
+IOBluetooth. The macOS backend is validated outgoing against one Android
+phone (itel RS4) — own SDP over L2CAP, mux handshake, in-process reconnect,
+daemon restart via inherited-link refresh — so keep treating it as
+experimental pending broader device coverage.
 Linux is also not release-grade: some adapter/phone combinations drop RFCOMM
 links, and the reconnect path can race BlueZ's "already connected" profile
 state. Keep LAN enabled as the fallback: when Bluetooth is disabled or
@@ -173,9 +175,13 @@ unavailable, a device whose last transport was Bluetooth falls back to its last
 LAN address and to the UDP reconnect broadcast. Linux BlueZ registers the KDE
 Connect RFCOMM service UUID (`185f3df4-3268-4e3f-9fca-d4d5059915bd`) for both
 incoming and outgoing connections; the macOS backend is outgoing-only until the
-incoming bond-before-data ordering is proven. macOS power-off, sleep/wake, and
-startup-with-Bluetooth-off recovery currently require a daemon restart because
-no verified power/lifecycle notification source is wired. The phone must be
+incoming bond-before-data ordering is proven. macOS controller power on/off
+is handled in-process via `IOBluetoothHostControllerPoweredOn/OffNotification`
+on the default notification centre (pending dials fail with `ErrNotPowerOn`
+and the manager's availability handler resumes reconnects on power-on);
+sleep/wake has no verified source wired yet. A fresh macOS client's first
+dial refreshes an inherited ACL link (closing it so the dial opens its own),
+which drops the phone's other profiles once. The phone must be
 paired at the OS level: use
 `bluetoothctl` on Linux or System Settings → Bluetooth on macOS. The OS bond is
 separate from KCD pairing. The bond encrypts the link and lets RFCOMM open; KCD
